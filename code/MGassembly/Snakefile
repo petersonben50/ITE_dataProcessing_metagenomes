@@ -28,6 +28,16 @@ SPADES_WRAPPER_SCRIPT = os.path.join(PLBS_LOCATION, config["spades_wrapper_scrip
 CONTIG_FILTER_SCRIPT = os.path.join(PLBS_LOCATION, config["contig_filter_script_name"])
 MIN_CONTIG_LENGTH = config["min_contig_length"]
 
+# Pyrodigal container and wrapper script paths. The wrapper runs inside the
+# container, where the PLBS is bound at PLBS_CONTAINER_MOUNT (see
+# run_workflow.sh), so both the host path (for the existence check / input
+# tracking) and the in-container path (for the shell command) are needed.
+PLBS_CONTAINER_MOUNT = "/opt/plbs"
+PYRODIGAL_CONTAINER = config["pyrodigal_container"]
+PYRODIGAL_WRAPPER_SCRIPT = os.path.join(PLBS_LOCATION, config["pyrodigal_wrapper_script_name"])
+PYRODIGAL_WRAPPER_SCRIPT_IN_CONTAINER = os.path.join(PLBS_CONTAINER_MOUNT, config["pyrodigal_wrapper_script_name"])
+PYRODIGAL_PROCEDURE = config.get("pyrodigal_procedure", "meta")
+
 # This check will fail the workflow early if the wrapper script path is invalid.
 if not os.path.exists(FASTP_WRAPPER_SCRIPT):
     raise FileNotFoundError(f"Error: fastp wrapper script not found at {FASTP_WRAPPER_SCRIPT}. "
@@ -39,6 +49,10 @@ if not os.path.exists(SPADES_WRAPPER_SCRIPT):
                             "and the script exists at that path.")
 if not os.path.exists(CONTIG_FILTER_SCRIPT):
     raise FileNotFoundError(f"Error: contig filter script not found at {CONTIG_FILTER_SCRIPT}. "
+                            "Please ensure 'plbs_location' in config.yaml is correct "
+                            "and the script exists at that path.")
+if not os.path.exists(PYRODIGAL_WRAPPER_SCRIPT):
+    raise FileNotFoundError(f"Error: pyrodigal wrapper script not found at {PYRODIGAL_WRAPPER_SCRIPT}. "
                             "Please ensure 'plbs_location' in config.yaml is correct "
                             "and the script exists at that path.")
 
@@ -55,15 +69,23 @@ FINAL_ASSEMBLIES_DIR = os.path.join(FINAL_DATA_ROOT, "assemblies")
 FINAL_ASSEMBLY = os.path.join(FINAL_ASSEMBLIES_DIR, "{metagenome_id}.fna")
 FINAL_CONTIG_MAP = os.path.join(FINAL_ASSEMBLIES_DIR, "{metagenome_id}_contig_name_map.tsv")
 FINAL_FILTER_REPORT = os.path.join(FINAL_ASSEMBLIES_DIR, "{metagenome_id}_length_filter_report.tsv")
+# ORF predictions from the final assemblies. The pyrodigal wrapper names its
+# outputs after the input basename, so <metagenome_id>.fna yields
+# <metagenome_id>.faa and <metagenome_id>.gff.
+FINAL_ORFS_DIR = os.path.join(FINAL_DATA_ROOT, "ORFs")
+FINAL_ORFS_FAA = os.path.join(FINAL_ORFS_DIR, "{metagenome_id}.faa")
+FINAL_ORFS_GFF = os.path.join(FINAL_ORFS_DIR, "{metagenome_id}.gff")
 
 
 # --- 3. Rule All (Define the final targets of the workflow) ---
-# We want to ensure all fastp JSON reports and final assemblies are generated
-# for all metagenomes. Requesting the final .fna pulls in the spades assembly.
+# We want to ensure all fastp JSON reports, final assemblies, and ORF
+# predictions are generated for all metagenomes. Requesting the final .faa
+# pulls in the final assembly, which in turn pulls in the spades assembly.
 rule all:
     input:
         expand(os.path.join(FASTP_FINAL_OUTPUT_DIR, "{metagenome_id}_fastp_report.json"), metagenome_id=METAGENOMES),
-        expand(FINAL_ASSEMBLY, metagenome_id=METAGENOMES)
+        expand(FINAL_ASSEMBLY, metagenome_id=METAGENOMES),
+        expand(FINAL_ORFS_FAA, metagenome_id=METAGENOMES)
 
 
 # --- 4. Rule for fastp QC and Trimming ---
@@ -205,5 +227,51 @@ rule collect_assembly:
             --output-report "{output.report}" \\
             --min-length {params.min_length} \\
             --prefix "{wildcards.metagenome_id}" \\
+            2> "{log}"
+        """
+
+
+# --- 7. Rule for ORF prediction with pyrodigal ---
+# Predicts ORFs on the length-filtered, renamed assembly using the pyrodigal
+# wrapper inside the pyrodigal container. Writes protein sequences (.faa) and
+# gene coordinates (.gff) to final_data_root/ORFs. The wrapper derives output
+# filenames from the input basename, so the outputs declared here must match
+# <metagenome_id>.faa / <metagenome_id>.gff.
+# NOTE: final_data_root must be bound into the container (see run_workflow.sh).
+rule predict_orfs:
+    name: "predict_orfs"
+
+    input:
+        assembly = FINAL_ASSEMBLY,
+        pyrodigal_wrapper_script = PYRODIGAL_WRAPPER_SCRIPT
+
+    output:
+        proteins = FINAL_ORFS_FAA,
+        gff = FINAL_ORFS_GFF
+
+    params:
+        output_dir = FINAL_ORFS_DIR,
+        procedure = PYRODIGAL_PROCEDURE,
+        internal_wrapper_script_path = PYRODIGAL_WRAPPER_SCRIPT_IN_CONTAINER
+
+    resources:
+        cpus_per_task = 1,
+        mem = "16G",
+        runtime = 480
+
+    log:
+        os.path.join(FINAL_ORFS_DIR, "logs", "{metagenome_id}_pyrodigal.log")
+
+    container: PYRODIGAL_CONTAINER
+
+    shell:
+        """
+        python3 {params.internal_wrapper_script_path} \\
+            --input-assemblies "{input.assembly}" \\
+            --output-dir "{params.output_dir}" \\
+            --output-format gff \\
+            --procedure {params.procedure} \\
+            --protein-ext .faa \\
+            --gff-ext .gff \\
             2> "{log}"
         """

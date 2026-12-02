@@ -34,9 +34,10 @@ echo "Snakemake version: $(snakemake --version)"
 
 # Bind mounts for Apptainer. The PLBS is mounted at /opt/plbs inside the
 # container, and the processed-data directory (processed_data_root in
-# config.yaml) is bound at its absolute host path so containerized rules can
-# write to it. A relative processed_data_root is resolved against the workflow
-# directory, matching how Snakemake interprets it.
+# config.yaml) and final-data directory (final_data_root) are bound at their
+# absolute host paths so containerized rules can read from and write to them.
+# A relative path is resolved against the workflow directory, matching how
+# Snakemake interprets it.
 #
 # Symlink handling: /home/uwm/petersob/Data is a symlink to
 # /tank/data/LS/petersob. Bind mounts cannot be placed *through* a
@@ -49,15 +50,28 @@ echo "Snakemake version: $(snakemake --version)"
 # --home <workdir>, which disables Apptainer's home auto-bind, so this must be
 # requested explicitly.
 PLBS_DIR="/tank/data/LS/petersob/Peterson_Lab_Bioinformatics_Scaffold"
-PROCESSED_DATA_ROOT=$(sed -nE 's/^processed_data_root:[[:space:]]*"?([^"#]*[^"#[:space:]])"?.*$/\1/p' config.yaml)
+# Read a "key: value" path from config.yaml (strips quotes and trailing
+# comments). Needed because the bind paths below must be known before
+# Snakemake starts, so this script re-reads the config itself.
+read_config_path() {
+    sed -nE "s/^$1:[[:space:]]*\"?([^\"#]*[^\"#[:space:]])\"?.*\$/\1/p" config.yaml
+}
+PROCESSED_DATA_ROOT=$(read_config_path processed_data_root)
 if [[ -z "$PROCESSED_DATA_ROOT" ]]; then
     echo "Error: could not read processed_data_root from config.yaml." >&2
     exit 1
 fi
-mkdir -p "$PROCESSED_DATA_ROOT"
+FINAL_DATA_ROOT=$(read_config_path final_data_root)
+if [[ -z "$FINAL_DATA_ROOT" ]]; then
+    echo "Error: could not read final_data_root from config.yaml." >&2
+    exit 1
+fi
+mkdir -p "$PROCESSED_DATA_ROOT" "$FINAL_DATA_ROOT"
 WORKSHOP_DIR=$(cd "$PROCESSED_DATA_ROOT" && pwd -P)
+FINAL_DIR=$(cd "$FINAL_DATA_ROOT" && pwd -P)
 echo "Processed data directory (physical path): $WORKSHOP_DIR"
-APPTAINER_BINDS="--bind ${PLBS_DIR}:/opt/plbs --bind ${WORKSHOP_DIR}:${WORKSHOP_DIR}:rw --bind ${HOME}:${HOME}"
+echo "Final data directory (physical path): $FINAL_DIR"
+APPTAINER_BINDS="--bind ${PLBS_DIR}:/opt/plbs --bind ${WORKSHOP_DIR}:${WORKSHOP_DIR}:rw --bind ${FINAL_DIR}:${FINAL_DIR}:rw --bind ${HOME}:${HOME}"
 
 # Run Snakemake with your profile
 # The --profile slurm ensures that individual rules are submitted to Slurm

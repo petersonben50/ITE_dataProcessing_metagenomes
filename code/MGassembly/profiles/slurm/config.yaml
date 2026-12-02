@@ -32,6 +32,11 @@ set-resources:
     mem: 240G
     slurm_partition: 256g
     runtime: 28800
+  predict_orfs:
+    cpus_per_task: 1
+    mem: 16G
+    slurm_partition: batch
+    runtime: 480
 
 # Enable Apptainer container usage for rules that specify a 'container:' directive.
 use-apptainer: true
