@@ -39,6 +39,11 @@ PYRODIGAL_WRAPPER_SCRIPT_IN_CONTAINER = os.path.join(PLBS_CONTAINER_MOUNT, confi
 PYRODIGAL_PROCEDURE = config.get("pyrodigal_procedure", "meta")
 
 # This check will fail the workflow early if the wrapper script path is invalid.
+# NOTE: the PLBS scripts are declared as rule inputs wrapped in ancient(), so
+# they must exist but their modification time never triggers a rerun (a git
+# checkout/pull or chmod in the PLBS would otherwise invalidate every
+# downstream output, including the multi-day assemblies). To deliberately
+# propagate a script change, use e.g. `snakemake --forcerun fastp_qc_trim`.
 if not os.path.exists(FASTP_WRAPPER_SCRIPT):
     raise FileNotFoundError(f"Error: fastp wrapper script not found at {FASTP_WRAPPER_SCRIPT}. "
                             "Please ensure 'plbs_location' in config.yaml is correct "
@@ -97,7 +102,7 @@ rule fastp_qc_trim:
         read1 = os.path.join(RAW_READS_DIR, "{metagenome_id}_R1.fastq.gz"),
         read2 = os.path.join(RAW_READS_DIR, "{metagenome_id}_R2.fastq.gz"),
         fastp_container = FASTP_CONTAINER,
-        fastp_wrapper_script = FASTP_WRAPPER_SCRIPT
+        fastp_wrapper_script = ancient(FASTP_WRAPPER_SCRIPT)
 
     output:
         trimmed_r1 = os.path.join(FASTP_FINAL_OUTPUT_DIR, "{metagenome_id}_R1_trimmed.fastq.gz"),
@@ -141,7 +146,7 @@ rule run_metaspades_assembly:
     name: "metaspades_assembly"
     
     input:
-        spades_wrapper_script = SPADES_WRAPPER_SCRIPT,
+        spades_wrapper_script = ancient(SPADES_WRAPPER_SCRIPT),
         # Inputs are the cleaned reads from the fastp_qc_trim rule
         trimmed_r1 = os.path.join(FASTP_FINAL_OUTPUT_DIR, "{metagenome_id}_R1_trimmed.fastq.gz"),
         trimmed_r2 = os.path.join(FASTP_FINAL_OUTPUT_DIR, "{metagenome_id}_R2_trimmed.fastq.gz"),
@@ -198,7 +203,7 @@ rule collect_assembly:
 
     input:
         contigs = SPADES_FINAL_CONTIGS,
-        filter_script = CONTIG_FILTER_SCRIPT
+        filter_script = ancient(CONTIG_FILTER_SCRIPT)
 
     output:
         assembly = FINAL_ASSEMBLY,
@@ -243,7 +248,7 @@ rule predict_orfs:
 
     input:
         assembly = FINAL_ASSEMBLY,
-        pyrodigal_wrapper_script = PYRODIGAL_WRAPPER_SCRIPT
+        pyrodigal_wrapper_script = ancient(PYRODIGAL_WRAPPER_SCRIPT)
 
     output:
         proteins = FINAL_ORFS_FAA,
