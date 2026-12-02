@@ -33,6 +33,7 @@ spades_container: "/tank/data/LS/petersob/containers/metaSPADes.sif"
 plbs_location: "/tank/data/LS/petersob/Peterson_Lab_Bioinformatics_Scaffold"
 fastp_wrapper_script_name: "executables/filterReads_for_MGassembly_by_fastp.sh"
 spades_wrapper_script_name: "executables/MGassembly/assembleReads_by_metaspades.py"
+contig_filter_script_name: "executables/MGassembly/filter_and_rename_contigs.py"
 
 #==============================================================================#
 #                           MG assembly by metaSPADes                          #
@@ -41,3 +42,10 @@ spades_wrapper_script_name: "executables/MGassembly/assembleReads_by_metaspades.
 
 # SPADes settings
 spades_kmers: "21,33,55,77,99,127"
+
+#==============================================================================#
+#                       Assembly length filtering/renaming                     #
+#==============================================================================#
+
+# Contigs shorter than this (bp) are dropped from the final assemblies.
+min_contig_length: 1000

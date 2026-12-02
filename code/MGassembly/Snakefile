@@ -24,6 +24,10 @@ SPADES_CONTAINER = config["spades_container"]
 SPADES_KMERS = config["spades_kmers"]
 SPADES_WRAPPER_SCRIPT = os.path.join(PLBS_LOCATION, config["spades_wrapper_script_name"])
 
+# Contig length filtering/renaming script and settings
+CONTIG_FILTER_SCRIPT = os.path.join(PLBS_LOCATION, config["contig_filter_script_name"])
+MIN_CONTIG_LENGTH = config["min_contig_length"]
+
 # This check will fail the workflow early if the wrapper script path is invalid.
 if not os.path.exists(FASTP_WRAPPER_SCRIPT):
     raise FileNotFoundError(f"Error: fastp wrapper script not found at {FASTP_WRAPPER_SCRIPT}. "
@@ -31,6 +35,10 @@ if not os.path.exists(FASTP_WRAPPER_SCRIPT):
                             "and the script exists at that path.")
 if not os.path.exists(SPADES_WRAPPER_SCRIPT):
     raise FileNotFoundError(f"Error: spades wrapper script not found at {SPADES_WRAPPER_SCRIPT}. "
+                            "Please ensure 'plbs_location' in config.yaml is correct "
+                            "and the script exists at that path.")
+if not os.path.exists(CONTIG_FILTER_SCRIPT):
+    raise FileNotFoundError(f"Error: contig filter script not found at {CONTIG_FILTER_SCRIPT}. "
                             "Please ensure 'plbs_location' in config.yaml is correct "
                             "and the script exists at that path.")
 
@@ -41,9 +49,12 @@ FASTP_FINAL_OUTPUT_DIR = os.path.join(PROCESSED_DATA_ROOT, "fastp_filtering", "{
 SPADES_BASE_OUTPUT_DIR = os.path.join(PROCESSED_DATA_ROOT, "spades_assembly", "{metagenome_id}")
 # A marker file inside the spades output dir to signify completion.
 SPADES_FINAL_CONTIGS = os.path.join(SPADES_BASE_OUTPUT_DIR, "{metagenome_id}_spades_output", "contigs.fasta")
-# Final, renamed assembly in the final data root.
+# Final, length-filtered assembly with renamed contigs in the final data root,
+# plus a map back to the original SPAdes headers and a filtering summary.
 FINAL_ASSEMBLIES_DIR = os.path.join(FINAL_DATA_ROOT, "assemblies")
 FINAL_ASSEMBLY = os.path.join(FINAL_ASSEMBLIES_DIR, "{metagenome_id}.fna")
+FINAL_CONTIG_MAP = os.path.join(FINAL_ASSEMBLIES_DIR, "{metagenome_id}_contig_name_map.tsv")
+FINAL_FILTER_REPORT = os.path.join(FINAL_ASSEMBLIES_DIR, "{metagenome_id}_length_filter_report.tsv")
 
 
 # --- 3. Rule All (Define the final targets of the workflow) ---
@@ -154,18 +165,26 @@ rule run_metaspades_assembly:
         """
 
 
-# --- 6. Rule to collect final assemblies ---
-# Copies contigs.fasta out of the workshop directory into final_data_root/assemblies,
-# renamed to <metagenome_id>.fna. A copy (rather than a move) is used so the
-# spades rule's declared output stays in place and is not re-triggered on reruns.
+# --- 6. Rule to filter and collect final assemblies ---
+# Reads contigs.fasta from the workshop directory, drops contigs shorter than
+# min_contig_length, renames the rest to <metagenome_id>_0000001, ... (anvi'o-
+# compatible), and writes <metagenome_id>.fna to final_data_root/assemblies
+# along with a name map and filtering report. The SPAdes output is left in
+# place so the assembly rule is not re-triggered on reruns.
 rule collect_assembly:
     name: "collect_assembly"
 
     input:
-        contigs = SPADES_FINAL_CONTIGS
+        contigs = SPADES_FINAL_CONTIGS,
+        filter_script = CONTIG_FILTER_SCRIPT
 
     output:
-        assembly = FINAL_ASSEMBLY
+        assembly = FINAL_ASSEMBLY,
+        contig_map = FINAL_CONTIG_MAP,
+        report = FINAL_FILTER_REPORT
+
+    params:
+        min_length = MIN_CONTIG_LENGTH
 
     resources:
         cpus_per_task = 1,
@@ -179,5 +198,12 @@ rule collect_assembly:
 
     shell:
         """
-        cp "{input.contigs}" "{output.assembly}" 2> "{log}"
+        python3 "{input.filter_script}" \\
+            --input "{input.contigs}" \\
+            --output-fasta "{output.assembly}" \\
+            --output-map "{output.contig_map}" \\
+            --output-report "{output.report}" \\
+            --min-length {params.min_length} \\
+            --prefix "{wildcards.metagenome_id}" \\
+            2> "{log}"
         """
