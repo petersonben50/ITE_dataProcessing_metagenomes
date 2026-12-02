@@ -29,6 +29,7 @@ final_data_root: "/tank/data/LS/petersob/petersob/ITE/MGassembly_final"
 fastp_container: "/tank/data/LS/petersob/containers/fastp.sif"
 spades_container: "/tank/data/LS/petersob/containers/metaSPADes.sif"
 pyrodigal_container: "/tank/data/LS/petersob/containers/pyrodigal.sif"
+bowtie2_container: "/tank/data/LS/petersob/containers/mapping_bowtie2.sif"
 
 # Wrapper scripts. Relative to PLBS.
 plbs_location: "/tank/data/LS/petersob/Peterson_Lab_Bioinformatics_Scaffold"
@@ -36,6 +37,9 @@ fastp_wrapper_script_name: "executables/filterReads_for_MGassembly_by_fastp.sh"
 spades_wrapper_script_name: "executables/MGassembly/assembleReads_by_metaspades.py"
 contig_filter_script_name: "executables/MGassembly/filter_and_rename_contigs.py"
 pyrodigal_wrapper_script_name: "executables/MGassemblyAnnotation/annotate_MGassembly_ORFs_pyrodigal.py"
+bowtie2_index_script_name: "executables/MGassemblyReadMapping/index_MGassembly_by_bowtie.py"
+bowtie2_map_script_name: "executables/MGassemblyReadMapping/mapReads_MGassembly_by_bowtie.py"
+orf_coverage_script_name: "executables/MGassemblyReadMapping/summarize_ORF_coverage_by_samtools.py"
 
 #==============================================================================#
 #                           MG assembly by metaSPADes                          #
@@ -59,3 +63,11 @@ min_contig_length: 1000
 # Pyrodigal procedure mode: "meta" for metagenome assemblies, "single" for
 # isolate genomes.
 pyrodigal_procedure: "meta"
+
+#==============================================================================#
+#                    Read mapping and ORF coverage by bowtie2                  #
+#==============================================================================#
+
+# Minimum mapping quality for an alignment to count toward ORF depth
+# (samtools bedcov -Q). 0 counts every primary mapped alignment.
+orf_coverage_min_mapq: 0

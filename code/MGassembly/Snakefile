@@ -38,6 +38,18 @@ PYRODIGAL_WRAPPER_SCRIPT = os.path.join(PLBS_LOCATION, config["pyrodigal_wrapper
 PYRODIGAL_WRAPPER_SCRIPT_IN_CONTAINER = os.path.join(PLBS_CONTAINER_MOUNT, config["pyrodigal_wrapper_script_name"])
 PYRODIGAL_PROCEDURE = config.get("pyrodigal_procedure", "meta")
 
+# Bowtie2/samtools container and the PLBS mapping scripts. These scripts run
+# inside the bowtie2 container, so (like pyrodigal) both host and in-container
+# paths are needed.
+BOWTIE2_CONTAINER = config["bowtie2_container"]
+BOWTIE2_INDEX_SCRIPT = os.path.join(PLBS_LOCATION, config["bowtie2_index_script_name"])
+BOWTIE2_INDEX_SCRIPT_IN_CONTAINER = os.path.join(PLBS_CONTAINER_MOUNT, config["bowtie2_index_script_name"])
+BOWTIE2_MAP_SCRIPT = os.path.join(PLBS_LOCATION, config["bowtie2_map_script_name"])
+BOWTIE2_MAP_SCRIPT_IN_CONTAINER = os.path.join(PLBS_CONTAINER_MOUNT, config["bowtie2_map_script_name"])
+ORF_COVERAGE_SCRIPT = os.path.join(PLBS_LOCATION, config["orf_coverage_script_name"])
+ORF_COVERAGE_SCRIPT_IN_CONTAINER = os.path.join(PLBS_CONTAINER_MOUNT, config["orf_coverage_script_name"])
+ORF_COVERAGE_MIN_MAPQ = config.get("orf_coverage_min_mapq", 0)
+
 # This check will fail the workflow early if the wrapper script path is invalid.
 # NOTE: the PLBS scripts are declared as rule inputs wrapped in ancient(), so
 # they must exist but their modification time never triggers a rerun (a git
@@ -60,6 +72,13 @@ if not os.path.exists(PYRODIGAL_WRAPPER_SCRIPT):
     raise FileNotFoundError(f"Error: pyrodigal wrapper script not found at {PYRODIGAL_WRAPPER_SCRIPT}. "
                             "Please ensure 'plbs_location' in config.yaml is correct "
                             "and the script exists at that path.")
+for _script_label, _script_path in (("bowtie2 index", BOWTIE2_INDEX_SCRIPT),
+                                    ("bowtie2 mapping", BOWTIE2_MAP_SCRIPT),
+                                    ("ORF coverage", ORF_COVERAGE_SCRIPT)):
+    if not os.path.exists(_script_path):
+        raise FileNotFoundError(f"Error: {_script_label} script not found at {_script_path}. "
+                                "Please ensure 'plbs_location' in config.yaml is correct "
+                                "and the script exists at that path.")
 
 
 
@@ -80,17 +99,35 @@ FINAL_FILTER_REPORT = os.path.join(FINAL_ASSEMBLIES_DIR, "{metagenome_id}_length
 FINAL_ORFS_DIR = os.path.join(FINAL_DATA_ROOT, "ORFs")
 FINAL_ORFS_FAA = os.path.join(FINAL_ORFS_DIR, "{metagenome_id}.faa")
 FINAL_ORFS_GFF = os.path.join(FINAL_ORFS_DIR, "{metagenome_id}.gff")
+# Read mapping. Reads are re-filtered with fastp *without* merging overlapping
+# pairs (bowtie2 wants intact pairs), each final assembly is indexed with
+# bowtie2-build, and each metagenome is mapped to its own assembly. The PLBS
+# mapping script names outputs <metagenome>_to_<assembly>_bowtie2.*, so for
+# self-mapping both halves are the same metagenome_id.
+FASTP_MAPPING_OUTPUT_DIR = os.path.join(PROCESSED_DATA_ROOT, "fastp_filtering_for_mapping", "{metagenome_id}")
+BOWTIE2_INDEX_DIR = os.path.join(PROCESSED_DATA_ROOT, "bowtie2_indices", "{metagenome_id}")
+BOWTIE2_INDEX_PREFIX = os.path.join(BOWTIE2_INDEX_DIR, "{metagenome_id}_bowtie2_index")
+BOWTIE2_INDEX_EXTS = [".1.bt2", ".2.bt2", ".3.bt2", ".4.bt2", ".rev.1.bt2", ".rev.2.bt2"]
+BOWTIE2_MAPPING_DIR = os.path.join(PROCESSED_DATA_ROOT, "bowtie2_mapping", "{metagenome_id}")
+BOWTIE2_MAPPING_STEM = os.path.join(BOWTIE2_MAPPING_DIR, "{metagenome_id}_to_{metagenome_id}_bowtie2")
+BOWTIE2_SORTED_BAM = BOWTIE2_MAPPING_STEM + ".bam"
+BOWTIE2_SORTED_BAI = BOWTIE2_MAPPING_STEM + ".bam.bai"
+# Mean read depth over each predicted ORF, in the final data root.
+FINAL_ORF_COVERAGE_DIR = os.path.join(FINAL_DATA_ROOT, "ORF_coverage")
+FINAL_ORF_COVERAGE = os.path.join(FINAL_ORF_COVERAGE_DIR, "{metagenome_id}_ORF_coverage.tsv")
 
 
 # --- 3. Rule All (Define the final targets of the workflow) ---
-# We want to ensure all fastp JSON reports, final assemblies, and ORF
-# predictions are generated for all metagenomes. Requesting the final .faa
-# pulls in the final assembly, which in turn pulls in the spades assembly.
+# We want to ensure all fastp JSON reports, final assemblies, ORF predictions,
+# and per-ORF coverage tables are generated for all metagenomes. Requesting the
+# coverage table pulls in the mapping, which pulls in the index, the final
+# assembly, the ORFs, and the unmerged fastp reads.
 rule all:
     input:
         expand(os.path.join(FASTP_FINAL_OUTPUT_DIR, "{metagenome_id}_fastp_report.json"), metagenome_id=METAGENOMES),
         expand(FINAL_ASSEMBLY, metagenome_id=METAGENOMES),
-        expand(FINAL_ORFS_FAA, metagenome_id=METAGENOMES)
+        expand(FINAL_ORFS_FAA, metagenome_id=METAGENOMES),
+        expand(FINAL_ORF_COVERAGE, metagenome_id=METAGENOMES)
 
 
 # --- 4. Rule for fastp QC and Trimming ---
@@ -278,5 +315,186 @@ rule predict_orfs:
             --procedure {params.procedure} \\
             --protein-ext .faa \\
             --gff-ext .gff \\
+            2> "{log}"
+        """
+
+
+# --- 8. Rule for fastp QC and trimming for read mapping (no merging) ---
+# Re-filters the raw reads with the same fastp wrapper and settings as
+# fastp_qc_trim, but without --output_merged, so fastp runs without --merge
+# and overlapping pairs are kept as intact R1/R2 pairs for bowtie2.
+rule fastp_qc_trim_for_mapping:
+    name: "fastp_qc_trim_for_mapping"
+
+    input:
+        read1 = os.path.join(RAW_READS_DIR, "{metagenome_id}_R1.fastq.gz"),
+        read2 = os.path.join(RAW_READS_DIR, "{metagenome_id}_R2.fastq.gz"),
+        fastp_container = FASTP_CONTAINER,
+        fastp_wrapper_script = ancient(FASTP_WRAPPER_SCRIPT)
+
+    output:
+        trimmed_r1 = os.path.join(FASTP_MAPPING_OUTPUT_DIR, "{metagenome_id}_R1_trimmed.fastq.gz"),
+        trimmed_r2 = os.path.join(FASTP_MAPPING_OUTPUT_DIR, "{metagenome_id}_R2_trimmed.fastq.gz"),
+        unpaired1 = os.path.join(FASTP_MAPPING_OUTPUT_DIR, "{metagenome_id}_R1_unpaired.fastq.gz"),
+        unpaired2 = os.path.join(FASTP_MAPPING_OUTPUT_DIR, "{metagenome_id}_R2_unpaired.fastq.gz"),
+        failed = os.path.join(FASTP_MAPPING_OUTPUT_DIR, "{metagenome_id}_failed.fastq.gz"),
+        fastp_json = os.path.join(FASTP_MAPPING_OUTPUT_DIR, "{metagenome_id}_fastp_report.json"),
+        fastp_html = os.path.join(FASTP_MAPPING_OUTPUT_DIR, "{metagenome_id}_fastp_report.html")
+
+    resources:
+        cpus_per_task = 7
+
+    log:
+        os.path.join(FASTP_MAPPING_OUTPUT_DIR, "logs", "{metagenome_id}_fastp.log")
+
+    shell:
+        """
+        {input.fastp_wrapper_script} \\
+            --fastp_container "{input.fastp_container}" \\
+            --metagenome_id "{wildcards.metagenome_id}" \\
+            --num_threads "{resources.cpus_per_task}" \\
+            --input_read1 "{input.read1}" \\
+            --input_read2 "{input.read2}" \\
+            --output_trimmed_r1 "{output.trimmed_r1}" \\
+            --output_trimmed_r2 "{output.trimmed_r2}" \\
+            --output_unpaired1 "{output.unpaired1}" \\
+            --output_unpaired2 "{output.unpaired2}" \\
+            --output_failed "{output.failed}" \\
+            --output_json "{output.fastp_json}" \\
+            --output_html "{output.fastp_html}" \\
+            > "{log}" 2>&1
+        """
+
+
+# --- 9. Rule to index the final assemblies with bowtie2-build ---
+# The PLBS index script writes <output-name>_bowtie2_index.*.bt2 into
+# --output-dir. The six .bt2 files are declared explicitly so Snakemake can
+# verify the index is complete. (bowtie2-build switches to .bt2l files for
+# references > 4 Gbp; the length-filtered assemblies are far below that.)
+rule index_assembly_bowtie2:
+    name: "index_assembly_bowtie2"
+
+    input:
+        assembly = FINAL_ASSEMBLY,
+        index_script = ancient(BOWTIE2_INDEX_SCRIPT)
+
+    output:
+        multiext(BOWTIE2_INDEX_PREFIX, *BOWTIE2_INDEX_EXTS)
+
+    params:
+        output_dir = BOWTIE2_INDEX_DIR,
+        internal_script_path = BOWTIE2_INDEX_SCRIPT_IN_CONTAINER
+
+    resources:
+        cpus_per_task = 4,
+        mem = "16G",
+        runtime = 240
+
+    log:
+        os.path.join(BOWTIE2_INDEX_DIR, "logs", "{metagenome_id}_bowtie2_build.log")
+
+    container: BOWTIE2_CONTAINER
+
+    shell:
+        """
+        python3 {params.internal_script_path} \\
+            --input-assembly "{input.assembly}" \\
+            --output-name "{wildcards.metagenome_id}" \\
+            --output-dir "{params.output_dir}" \\
+            > "{log}" 2>&1
+        """
+
+
+# --- 10. Rule to map unmerged reads to their own assembly with bowtie2 ---
+# The PLBS mapping script runs bowtie2, then samtools view/sort/index, leaving
+# the SAM, unsorted BAM, sorted BAM, and .bai in --output-dir. The SAM and
+# unsorted BAM are deleted after a successful run; only the sorted BAM and its
+# index are declared as outputs.
+rule map_reads_bowtie2:
+    name: "map_reads_bowtie2"
+
+    input:
+        index = multiext(BOWTIE2_INDEX_PREFIX, *BOWTIE2_INDEX_EXTS),
+        trimmed_r1 = os.path.join(FASTP_MAPPING_OUTPUT_DIR, "{metagenome_id}_R1_trimmed.fastq.gz"),
+        trimmed_r2 = os.path.join(FASTP_MAPPING_OUTPUT_DIR, "{metagenome_id}_R2_trimmed.fastq.gz"),
+        unpaired1 = os.path.join(FASTP_MAPPING_OUTPUT_DIR, "{metagenome_id}_R1_unpaired.fastq.gz"),
+        unpaired2 = os.path.join(FASTP_MAPPING_OUTPUT_DIR, "{metagenome_id}_R2_unpaired.fastq.gz"),
+        map_script = ancient(BOWTIE2_MAP_SCRIPT)
+
+    output:
+        bam = BOWTIE2_SORTED_BAM,
+        bai = BOWTIE2_SORTED_BAI
+
+    params:
+        index_dir = BOWTIE2_INDEX_DIR,
+        output_dir = BOWTIE2_MAPPING_DIR,
+        sam = BOWTIE2_MAPPING_STEM + ".sam",
+        unsorted_bam = BOWTIE2_MAPPING_STEM + "_unsorted.bam",
+        internal_script_path = BOWTIE2_MAP_SCRIPT_IN_CONTAINER
+
+    resources:
+        cpus_per_task = 16,
+        mem = "64G",
+        runtime = 1440
+
+    log:
+        os.path.join(BOWTIE2_MAPPING_DIR, "logs", "{metagenome_id}_bowtie2_mapping.log")
+
+    container: BOWTIE2_CONTAINER
+
+    shell:
+        """
+        python3 {params.internal_script_path} \\
+            --bowtie2_index_folder "{params.index_dir}" \\
+            --r1 "{input.trimmed_r1}" \\
+            --r2 "{input.trimmed_r2}" \\
+            --single "{input.unpaired1}" "{input.unpaired2}" \\
+            --output-dir "{params.output_dir}" \\
+            --assembly-name "{wildcards.metagenome_id}" \\
+            --metagenome-name "{wildcards.metagenome_id}" \\
+            --threads {resources.cpus_per_task} \\
+            > "{log}" 2>&1
+        rm -f "{params.sam}" "{params.unsorted_bam}"
+        """
+
+
+# --- 11. Rule to summarize mean read depth over each ORF ---
+# Converts the pyrodigal GFF to BED, runs samtools bedcov against the sorted
+# BAM, and writes a per-ORF TSV (orf_id, contig, start, end, strand, length,
+# summed_depth, mean_depth, read_count) to final_data_root/ORF_coverage. The
+# orf_id matches the headers in the corresponding .faa file.
+rule summarize_orf_coverage:
+    name: "summarize_orf_coverage"
+
+    input:
+        bam = BOWTIE2_SORTED_BAM,
+        bai = BOWTIE2_SORTED_BAI,
+        gff = FINAL_ORFS_GFF,
+        coverage_script = ancient(ORF_COVERAGE_SCRIPT)
+
+    output:
+        coverage = FINAL_ORF_COVERAGE
+
+    params:
+        min_mapq = ORF_COVERAGE_MIN_MAPQ,
+        internal_script_path = ORF_COVERAGE_SCRIPT_IN_CONTAINER
+
+    resources:
+        cpus_per_task = 1,
+        mem = "8G",
+        runtime = 240
+
+    log:
+        os.path.join(FINAL_ORF_COVERAGE_DIR, "logs", "{metagenome_id}_orf_coverage.log")
+
+    container: BOWTIE2_CONTAINER
+
+    shell:
+        """
+        python3 {params.internal_script_path} \\
+            --gff "{input.gff}" \\
+            --bam "{input.bam}" \\
+            --output "{output.coverage}" \\
+            --min-mapq {params.min_mapq} \\
             2> "{log}"
         """
