@@ -11,6 +11,15 @@
 #SBATCH --mail-type=END,FAIL
 #SBATCH --mail-user=petersob@uwm.edu
 
+# Any arguments given to this script are forwarded to snakemake, e.g.
+#   sbatch run_workflow.sh --until fastp_qc_trim
+#   sbatch run_workflow.sh -n
+# They are stashed and the positional parameters cleared because `source`
+# without arguments passes the caller's "$@" to the sourced script, which
+# would make conda's activate script choke on them.
+SNAKEMAKE_EXTRA_ARGS=("$@")
+set --
+
 # Activate the conda environment where Snakemake is installed
 source /tank/data/LS/petersob/petersob/conda/bin/activate
 conda activate snakemake_env
@@ -77,7 +86,8 @@ APPTAINER_BINDS="--bind ${PLBS_DIR}:/opt/plbs --bind ${WORKSHOP_DIR}:${WORKSHOP_
 # The --profile slurm ensures that individual rules are submitted to Slurm
 # by the Snakemake master process running on this batch node.
 # --apptainer-args on the command line overrides the value in the profile.
+# Extra arguments passed to this script (see top of file) are appended.
 snakemake --workflow-profile profiles/slurm --keep-going --rerun-incomplete \
-    --apptainer-args "${APPTAINER_BINDS}"
+    --apptainer-args "${APPTAINER_BINDS}" "${SNAKEMAKE_EXTRA_ARGS[@]}"
 
 echo "Snakemake workflow finished."
