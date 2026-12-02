@@ -41,15 +41,18 @@ FASTP_FINAL_OUTPUT_DIR = os.path.join(PROCESSED_DATA_ROOT, "fastp_filtering", "{
 SPADES_BASE_OUTPUT_DIR = os.path.join(PROCESSED_DATA_ROOT, "spades_assembly", "{metagenome_id}")
 # A marker file inside the spades output dir to signify completion.
 SPADES_FINAL_CONTIGS = os.path.join(SPADES_BASE_OUTPUT_DIR, "{metagenome_id}_spades_output", "contigs.fasta")
+# Final, renamed assembly in the final data root.
+FINAL_ASSEMBLIES_DIR = os.path.join(FINAL_DATA_ROOT, "assemblies")
+FINAL_ASSEMBLY = os.path.join(FINAL_ASSEMBLIES_DIR, "{metagenome_id}.fna")
 
 
 # --- 3. Rule All (Define the final targets of the workflow) ---
-# We want to ensure all fastp JSON reports are generated for all metagenomes.
-# This will be the main output to check for completion of this stage.
+# We want to ensure all fastp JSON reports and final assemblies are generated
+# for all metagenomes. Requesting the final .fna pulls in the spades assembly.
 rule all:
     input:
         expand(os.path.join(FASTP_FINAL_OUTPUT_DIR, "{metagenome_id}_fastp_report.json"), metagenome_id=METAGENOMES),
-        expand(SPADES_FINAL_CONTIGS, metagenome_id=METAGENOMES)
+        expand(FINAL_ASSEMBLY, metagenome_id=METAGENOMES)
 
 
 # --- 4. Rule for fastp QC and Trimming ---
@@ -148,4 +151,33 @@ rule run_metaspades_assembly:
             --threads {resources.cpus_per_task} \\
             --memory {resources.mem_to_use} \\
             --kmers {params.kmers}
+        """
+
+
+# --- 6. Rule to collect final assemblies ---
+# Copies contigs.fasta out of the workshop directory into final_data_root/assemblies,
+# renamed to <metagenome_id>.fna. A copy (rather than a move) is used so the
+# spades rule's declared output stays in place and is not re-triggered on reruns.
+rule collect_assembly:
+    name: "collect_assembly"
+
+    input:
+        contigs = SPADES_FINAL_CONTIGS
+
+    output:
+        assembly = FINAL_ASSEMBLY
+
+    resources:
+        cpus_per_task = 1,
+        mem = "2G",
+        runtime = 30
+
+    localrule: True
+
+    log:
+        os.path.join(FINAL_ASSEMBLIES_DIR, "logs", "{metagenome_id}_collect_assembly.log")
+
+    shell:
+        """
+        cp "{input.contigs}" "{output.assembly}" 2> "{log}"
         """
