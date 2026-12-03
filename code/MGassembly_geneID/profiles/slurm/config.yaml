@@ -1,0 +1,37 @@
+# profiles/slurm/config.yaml
+
+# Maximum number of jobs to submit concurrently to the cluster.
+jobs: 12
+
+# Settings for slurm snakemake plugin catalog
+executor: slurm
+# Query job status via squeue (talks to slurmctld) rather than sacct, which
+# needs the slurmdbd accounting database and is unreachable from compute
+# nodes on this cluster. Requires MinJobAge (300 s here) to exceed the
+# plugin's polling interval so finished jobs remain visible.
+slurm-status-command: squeue
+default-resources:
+  nodes: 1
+  tasks: 1
+  cpus_per_task: 4
+  mem: 8G
+  slurm_partition: batch
+  runtime: 120
+set-resources:
+  # One job per (metagenome, HMM). hmmsearch of a single profile against a
+  # metagenome's ORFs is fast and light; 4 CPUs / 8G is generous.
+  hmmsearch_orfs:
+    cpus_per_task: 4
+    mem: 8G
+    slurm_partition: batch
+    runtime: 120
+
+# Enable Apptainer container usage for rules that specify a 'container:' directive.
+use-apptainer: true
+
+# Set up the binding for the PLBS.
+# NOTE: run_workflow.sh overrides this on the command line to also bind the
+# workshop directory (processed_data_root) and final directory
+# (final_data_root) at their absolute host paths. This default is only used
+# if snakemake is invoked directly with this profile.
+apptainer-args: "--bind /tank/data/LS/petersob/Peterson_Lab_Bioinformatics_Scaffold:/opt/plbs"

@@ -1,0 +1,240 @@
+#==============================================================================#
+#                  Snakemake Workflow (Snakefile) - gene ID                    #
+#==============================================================================#
+# Searches the amino acid ORFs predicted by the MGassembly workflow against a
+# panel of HMMs (hmmsearch, inside the hmmer container), collects the hit
+# sequences per HMM, and summarizes every hit, joined to ORF read coverage, in
+# a single TSV under final_data_root/gene_ID.
+
+import os
+import re
+
+# --- 1. Configuration Loading ---
+configfile: "config.yaml"
+
+METAGENOMES = config["metagenomes"]
+PROCESSED_DATA_ROOT = config["processed_data_root"]
+FINAL_DATA_ROOT = config["final_data_root"]
+PLBS_LOCATION = config["plbs_location"]
+ORFS_DIR = config["orfs_dir"]
+ORF_COVERAGE_DIR = config["orf_coverage_dir"]
+
+# The hmmsearch wrapper runs inside the hmmer container, where the PLBS is
+# bound at PLBS_CONTAINER_MOUNT (see run_workflow.sh), so both the host path
+# (existence check / input tracking) and the in-container path (shell
+# command) are needed. The same applies to the HMM profile files. The summary
+# script runs outside the container (localrule), so only its host path is used.
+PLBS_CONTAINER_MOUNT = config.get("plbs_container_mount", "/opt/plbs")
+HMMER_CONTAINER = config["hmmer_container"]
+HMMSEARCH_SCRIPT = os.path.join(PLBS_LOCATION, config["hmmsearch_wrapper_script_name"])
+HMMSEARCH_SCRIPT_IN_CONTAINER = os.path.join(PLBS_CONTAINER_MOUNT, config["hmmsearch_wrapper_script_name"])
+HMM_SUMMARIZE_SCRIPT = os.path.join(PLBS_LOCATION, config["hmm_summarize_script_name"])
+HMM_DIR = os.path.join(PLBS_LOCATION, config["hmm_dir_name"])
+HMM_DIR_IN_CONTAINER = os.path.join(PLBS_CONTAINER_MOUNT, config["hmm_dir_name"])
+HMM_FALLBACK_EVALUE = config.get("hmm_fallback_evalue", 1e-5)
+HITS_SUMMARY_FILENAME = config.get("hits_summary_filename", "HMM_hits_summary.tsv")
+
+# NOTE: the PLBS scripts and HMM files are declared as rule inputs wrapped in
+# ancient(), so they must exist but their modification time never triggers a
+# rerun (a git checkout/pull in the PLBS would otherwise invalidate every
+# search). To deliberately propagate a script or model change, use e.g.
+# `snakemake --forcerun hmmsearch_orfs`.
+for _script_label, _script_path in (("hmmsearch wrapper", HMMSEARCH_SCRIPT),
+                                    ("HMM hit summary", HMM_SUMMARIZE_SCRIPT)):
+    if not os.path.exists(_script_path):
+        raise FileNotFoundError(f"Error: {_script_label} script not found at {_script_path}. "
+                                "Please ensure 'plbs_location' in config.yaml is correct "
+                                "and the script exists at that path.")
+
+# HMM identifier (file stem, e.g. "rpL2_bact") -> host path / container path.
+# The stem doubles as the {hmm} wildcard and the 'hmm' column in the summary,
+# so it must be unique across the configured files.
+HMMS = {}
+HMMS_IN_CONTAINER = {}
+for _hmm_file in config["hmms"]:
+    _stem = os.path.splitext(_hmm_file)[0]
+    if _stem in HMMS:
+        raise ValueError(f"Error: duplicate HMM identifier '{_stem}' in config 'hmms' "
+                         f"({HMMS[_stem]} and {_hmm_file}).")
+    _host_path = os.path.join(HMM_DIR, _hmm_file)
+    if not os.path.exists(_host_path):
+        raise FileNotFoundError(f"Error: HMM file not found at {_host_path}. "
+                                "Please ensure 'plbs_location', 'hmm_dir_name' and 'hmms' "
+                                "in config.yaml are correct.")
+    HMMS[_stem] = _host_path
+    HMMS_IN_CONTAINER[_stem] = os.path.join(HMM_DIR_IN_CONTAINER, _hmm_file)
+
+
+# --- 2. Define Output Directories and Naming Conventions ---
+# Inputs from the MGassembly workflow.
+ORF_FAA = os.path.join(ORFS_DIR, "{metagenome_id}.faa")
+ORF_COVERAGE = os.path.join(ORF_COVERAGE_DIR, "{metagenome_id}_ORF_coverage.tsv")
+# hmmsearch outputs. The PLBS wrapper writes <output-basename><ext> for each
+# of stdout, --tblout, --domtblout and the extracted hit FASTA.
+HMMSEARCH_DIR = os.path.join(PROCESSED_DATA_ROOT, "hmmsearch", "{metagenome_id}")
+HMMSEARCH_STEM = os.path.join(HMMSEARCH_DIR, "{metagenome_id}__{hmm}")
+HMMSEARCH_STDOUT = HMMSEARCH_STEM + ".hmmsearch.txt"
+HMMSEARCH_TBLOUT = HMMSEARCH_STEM + ".hmmsearch.tblout"
+HMMSEARCH_DOMTBLOUT = HMMSEARCH_STEM + ".hmmsearch.domtblout"
+HMMSEARCH_HITS_FAA = HMMSEARCH_STEM + ".hmm_hits.faa"
+# Final outputs: one table of all hits and, per HMM, the hit sequences from
+# all metagenomes concatenated (input for downstream phylogenetics).
+GENE_ID_DIR = os.path.join(FINAL_DATA_ROOT, "gene_ID")
+HITS_SUMMARY = os.path.join(GENE_ID_DIR, HITS_SUMMARY_FILENAME)
+HIT_SEQUENCES_DIR = os.path.join(GENE_ID_DIR, "hit_sequences")
+HIT_SEQUENCES_FAA = os.path.join(HIT_SEQUENCES_DIR, "{hmm}.faa")
+
+
+wildcard_constraints:
+    metagenome_id = "|".join(re.escape(m) for m in METAGENOMES),
+    hmm = "|".join(re.escape(h) for h in HMMS)
+
+
+# --- 3. Rule All (Define the final targets of the workflow) ---
+rule all:
+    input:
+        HITS_SUMMARY,
+        expand(HIT_SEQUENCES_FAA, hmm=HMMS)
+
+
+# --- 4. Rule to search one metagenome's ORFs against one HMM ---
+# Runs the PLBS hmmsearch wrapper inside the hmmer container. With --cut-auto
+# the wrapper reads the threshold from the model header (TC -> GA -> NC) and
+# falls back to --fallback-evalue only for models without one; the choice is
+# logged. --keep-domtblout is requested so domain coordinates are available
+# for the HMM-coverage column in the summary.
+# NOTE: final_data_root (ORF inputs) must be bound into the container (see
+# run_workflow.sh).
+rule hmmsearch_orfs:
+    name: "hmmsearch_orfs"
+
+    input:
+        orfs = ORF_FAA,
+        hmm = lambda wildcards: ancient(HMMS[wildcards.hmm]),
+        hmmsearch_script = ancient(HMMSEARCH_SCRIPT)
+
+    output:
+        stdout = HMMSEARCH_STDOUT,
+        tblout = HMMSEARCH_TBLOUT,
+        domtblout = HMMSEARCH_DOMTBLOUT,
+        hits_faa = HMMSEARCH_HITS_FAA
+
+    params:
+        output_dir = HMMSEARCH_DIR,
+        output_basename = "{metagenome_id}__{hmm}",
+        hmm_in_container = lambda wildcards: HMMS_IN_CONTAINER[wildcards.hmm],
+        fallback_evalue = HMM_FALLBACK_EVALUE,
+        internal_script_path = HMMSEARCH_SCRIPT_IN_CONTAINER
+
+    resources:
+        cpus_per_task = 4,
+        mem = "8G",
+        runtime = 120
+
+    log:
+        os.path.join(HMMSEARCH_DIR, "logs", "{metagenome_id}__{hmm}_hmmsearch.log")
+
+    container: HMMER_CONTAINER
+
+    shell:
+        """
+        python3 {params.internal_script_path} \\
+            --hmm-model "{params.hmm_in_container}" \\
+            --input-aa-orfs "{input.orfs}" \\
+            --output-dir "{params.output_dir}" \\
+            --output-basename "{params.output_basename}" \\
+            --cpu {resources.cpus_per_task} \\
+            --cut-auto \\
+            --fallback-evalue {params.fallback_evalue} \\
+            --keep-domtblout \\
+            2> "{log}"
+        """
+
+
+# --- 5. Rule to concatenate hit sequences per HMM across metagenomes ---
+# ORF IDs are prefixed with the metagenome ID (contigs are renamed
+# <metagenome_id>_0000001 in the MGassembly workflow), so headers remain
+# unique after concatenation.
+rule concatenate_hit_sequences:
+    name: "concatenate_hit_sequences"
+
+    input:
+        expand(HMMSEARCH_HITS_FAA, metagenome_id=METAGENOMES, allow_missing=True)
+
+    output:
+        HIT_SEQUENCES_FAA
+
+    resources:
+        cpus_per_task = 1,
+        mem = "1G",
+        runtime = 10
+
+    localrule: True
+
+    shell:
+        """
+        cat {input} > "{output}"
+        """
+
+
+# --- 6. Rule to summarize all hits in a single table ---
+# Joins every tblout/domtblout to the ORF coverage tables from the MGassembly
+# workflow using the PLBS summary script (run locally, outside the container).
+# See that script's docstring for the column definitions.
+def _aggregate_hit_args(wildcards):
+    return " ".join(
+        "--hit {mg} {hmm} {tbl} {dom}".format(
+            mg=mg, hmm=hmm,
+            tbl=HMMSEARCH_TBLOUT.format(metagenome_id=mg, hmm=hmm),
+            dom=HMMSEARCH_DOMTBLOUT.format(metagenome_id=mg, hmm=hmm))
+        for mg in METAGENOMES for hmm in HMMS)
+
+
+def _aggregate_hmm_args(wildcards):
+    return " ".join(f"--hmm {hmm} {path}" for hmm, path in HMMS.items())
+
+
+def _aggregate_coverage_args(wildcards):
+    return " ".join(
+        f"--coverage {mg} {ORF_COVERAGE.format(metagenome_id=mg)}" for mg in METAGENOMES)
+
+
+rule summarize_hmm_hits:
+    name: "summarize_hmm_hits"
+
+    input:
+        tblouts = expand(HMMSEARCH_TBLOUT, metagenome_id=METAGENOMES, hmm=HMMS),
+        domtblouts = expand(HMMSEARCH_DOMTBLOUT, metagenome_id=METAGENOMES, hmm=HMMS),
+        coverage = expand(ORF_COVERAGE, metagenome_id=METAGENOMES),
+        hmms = [ancient(path) for path in HMMS.values()],
+        summarize_script = ancient(HMM_SUMMARIZE_SCRIPT)
+
+    output:
+        summary = HITS_SUMMARY
+
+    params:
+        hit_args = _aggregate_hit_args,
+        hmm_args = _aggregate_hmm_args,
+        coverage_args = _aggregate_coverage_args,
+        fallback_evalue = HMM_FALLBACK_EVALUE
+
+    resources:
+        cpus_per_task = 1,
+        mem = "4G",
+        runtime = 30
+
+    localrule: True
+
+    log:
+        os.path.join(GENE_ID_DIR, "logs", "summarize_hmm_hits.log")
+
+    shell:
+        """
+        python3 "{input.summarize_script}" \\
+            {params.hit_args} \\
+            {params.hmm_args} \\
+            {params.coverage_args} \\
+            --fallback-evalue {params.fallback_evalue} \\
+            --output "{output.summary}" \\
+            2> "{log}"
+        """

@@ -1,0 +1,106 @@
+#==============================================================================#
+#                 Snakemake Configuration (config.yaml) - gene ID              #
+#==============================================================================#
+# Searches the predicted ORFs from the MGassembly workflow against a panel of
+# HMMs and summarizes every hit (with ORF read coverage) in a single table.
+
+#==============================================================================#
+#                                    Global                                    #
+#==============================================================================#
+
+# --- Sample Definitions ---
+# List of metagenome IDs to process. Must match the IDs used in the MGassembly
+# workflow (code/MGassembly/config.yaml) so the ORF and coverage files exist.
+metagenomes:
+  - "ASBP005A"
+  - "ASBP005B"
+  - "ASBP005C"
+  - "ASBP005D"
+  - "ASBP005E"
+
+# Base directory where all processed (intermediate) data will be stored.
+processed_data_root: "/tank/data/LS/petersob/petersob/ITE/ITE_dataProcessing_metagenomes/data/MGassembly_geneID_workshop"
+# Base directory where all final data will be stored. The summary table is
+# written to <final_data_root>/gene_ID.
+final_data_root: "/tank/data/LS/petersob/petersob/ITE/MGassembly_final"
+
+# --- Inputs produced by the MGassembly workflow ---
+# Directory containing <metagenome_id>.faa amino acid ORF predictions.
+orfs_dir: "/tank/data/LS/petersob/petersob/ITE/MGassembly_final/ORFs"
+# Directory containing <metagenome_id>_ORF_coverage.tsv tables
+# (orf_id, contig, start, end, strand, length, summed_depth, mean_depth, read_count).
+orf_coverage_dir: "/tank/data/LS/petersob/petersob/ITE/MGassembly_final/ORF_coverage"
+
+# Apptainer container names
+hmmer_container: "/tank/data/LS/petersob/containers/hmmer.sif"
+
+# Wrapper scripts and resources. Relative to PLBS.
+plbs_location: "/tank/data/LS/petersob/Peterson_Lab_Bioinformatics_Scaffold"
+hmmsearch_wrapper_script_name: "executables/MGassemblyAnnotation/annotate_MGassembly_HMMsearch.py"
+hmm_summarize_script_name: "executables/MGassemblyAnnotation/annotate_MGassembly_HMMsummarize.py"
+hmm_dir_name: "resources/HMMs"
+# Where run_workflow.sh binds the PLBS inside the containers. Only change this
+# for local testing without Apptainer (set it equal to plbs_location).
+plbs_container_mount: "/opt/plbs"
+
+#==============================================================================#
+#                          HMM search with hmmsearch                           #
+#==============================================================================#
+
+# HMM profile files to search, relative to <plbs_location>/<hmm_dir_name>.
+# The file stem (name without extension) is used as the HMM identifier in
+# output filenames and in the summary table, so stems must be unique.
+hmms:
+  - "dsrA_TIGR02064.HMM"
+  - "hgcA.hmm"
+  - "rpL2_arch.HMM"
+  - "rpL2_bact.HMM"
+  - "rpL3_arch.HMM"
+  - "rpL3_bact.HMM"
+  - "rpL4_arch.HMM"
+  - "rpL4_bact.HMM"
+  - "rpL5_arch.HMM"
+  - "rpL5_bact.HMM"
+  - "rpL6_arch.HMM"
+  - "rpL6_bact.HMM"
+  - "rpL14_arch.HMM"
+  - "rpL14_bact.HMM"
+  - "rpL15_arch.HMM"
+  - "rpL15_bact.HMM"
+  - "rpL16_arch.HMM"
+  - "rpL16_bact.HMM"
+  - "rpL18_arch.HMM"
+  - "rpL18_bact.HMM"
+  - "rpL22_arch.HMM"
+  - "rpL22_bact.HMM"
+  - "rpL24_arch.HMM"
+  - "rpL24_bact.HMM"
+  - "rpS3_arch.HMM"
+  - "rpS3_bact.HMM"
+  - "rpS8_arch.HMM"
+  - "rpS8_bact.HMM"
+  - "rpS10_arch.HMM"
+  - "rpS10_bact.HMM"
+  - "rpS17_arch.HMM"
+  - "rpS17_bact.HMM"
+  - "rpS19_arch.HMM"
+  - "rpS19_bact.HMM"
+  - "TIGR03080_1.HMM"
+  - "TIGR03256_1.HMM"
+  - "TIGR04550_1.HMM"
+
+# Score threshold selection (annotate_MGassembly_HMMsearch.py --cut-auto).
+# Each HMM's header is inspected and the first available model-defined cutoff
+# is used, in this order of preference:
+#   TC (trusted cutoff) -> GA (gathering cutoff) -> NC (noise cutoff).
+# Only if a model carries none of these is the sequence E-value cutoff below
+# used instead (hmmsearch -E). The cutoff type and value applied to each HMM
+# are recorded in the summary table.
+hmm_fallback_evalue: 1.0e-5
+
+#==============================================================================#
+#                               Hit summary table                              #
+#==============================================================================#
+
+# Filename of the concatenated hit table written to <final_data_root>/gene_ID.
+hits_summary_filename: "HMM_hits_summary.tsv"
