@@ -8,8 +8,9 @@ identification.
 All heavy lifting is done by wrapper scripts and HMM profiles kept in the
 **Peterson Lab Bioinformatics Scaffold (PLBS)**, run inside Apptainer
 containers. This repository holds only the project-specific orchestration
-(Snakefiles, configs, Slurm profiles, and submit scripts); raw reads,
-intermediate data, and final products live outside the repo on `/tank`.
+(Snakefiles, configs, Slurm profiles, and submit scripts) plus small final
+tables under `dataFinal/`; raw reads, intermediate data, and large final
+products live outside the repo on `/tank`.
 
 > **Development note:** This repository is being developed collaboratively by
 > Ben Peterson (@petersonben50) and GitHub Copilot (an AI assistant, used
@@ -37,6 +38,9 @@ intermediate data, and final products live outside the repo on `/tank`.
 .
 ├── README.md
 ├── .gitignore                  # ignores data/, .snakemake/, Slurm master logs
+├── dataFinal/                  # committed final tables (small, shareable)
+│   └── assemblies/
+│       └── gene_ID_HMM_hits_summary.tsv
 └── code/
     ├── MGassembly/             # workflow 1: reads -> assembly -> ORFs -> coverage
     │   ├── Snakefile
@@ -110,8 +114,9 @@ Location: [`code/MGassembly_geneID/`](code/MGassembly_geneID/)
 
 Depends on the `MGassembly` outputs (`<final>/ORFs/<id>.faa` and
 `<final>/ORF_coverage/<id>_ORF_coverage.tsv`). Searches every metagenome's
-ORFs against a panel of HMMs and produces a single hit table plus per-HMM
-FASTA files for downstream phylogenetics.
+ORFs against a panel of HMMs and produces a single hit table (committed to
+this repo under `dataFinal/`) plus per-HMM FASTA files for downstream
+phylogenetics (kept on the server).
 
 ```
 <final>/ORFs/<id>.faa ──► hmmsearch_orfs (one job per metagenome × HMM)
@@ -121,14 +126,14 @@ FASTA files for downstream phylogenetics.
    concatenate_hit_sequences (per HMM)      summarize_hmm_hits (+ ORF coverage)
                  │                                    │
                  ▼                                    ▼
-   <final>/gene_ID/hit_sequences/<hmm>.faa   <final>/gene_ID/HMM_hits_summary.tsv
+   <final>/gene_ID/hit_sequences/<hmm>.faa   dataFinal/assemblies/gene_ID_HMM_hits_summary.tsv
 ```
 
 | Rule | Tool / container | What it does | Output location |
 |------|------------------|--------------|-----------------|
 | `hmmsearch_orfs` | HMMER (`hmmer.sif`) via PLBS `annotate_MGassembly_HMMsearch.py` | `hmmsearch` of one HMM against one metagenome's ORFs, with `--cut-auto` (threshold from the model header: TC → GA → NC; falls back to `hmm_fallback_evalue` = 1e-5 if none) and `--keep-domtblout`. Also extracts hit sequences to FASTA. | `<processed>/hmmsearch/<id>/<id>__<hmm>.hmmsearch.{txt,tblout,domtblout}`, `<id>__<hmm>.hmm_hits.faa` |
 | `concatenate_hit_sequences` | `cat` (local rule) | Concatenates each HMM's hit FASTAs across all metagenomes. Headers stay unique because ORF IDs carry the metagenome prefix. | `<final>/gene_ID/hit_sequences/<hmm>.faa` |
-| `summarize_hmm_hits` | Python (local rule) via PLBS `annotate_MGassembly_HMMsummarize.py` | Joins every tblout/domtblout to the ORF coverage tables; one row per hit with score/E-value, HMM coverage, applied cutoff type/value, and ORF depth. See the PLBS script docstring for column definitions. | `<final>/gene_ID/HMM_hits_summary.tsv` |
+| `summarize_hmm_hits` | Python (local rule) via PLBS `annotate_MGassembly_HMMsummarize.py` | Joins every tblout/domtblout to the ORF coverage tables; one row per hit with score/E-value, HMM coverage, applied cutoff type/value, ORF depth, and a `best_hit_for_orf` flag marking the top-scoring HMM when an ORF hits several. See the PLBS script docstring for column definitions. | `dataFinal/assemblies/gene_ID_HMM_hits_summary.tsv` (in repo; path set by `hits_summary`). Log in `<processed>/logs/`. |
 
 HMM panel (from `<plbs>/resources/HMMs/`, configured under `hmms`):
 
@@ -140,6 +145,14 @@ HMM panel (from `<plbs>/resources/HMMs/`, configured under `hmms`):
 The HMM file stem (e.g. `rpL2_bact`) is the `{hmm}` wildcard, appears in
 output filenames, and is the `hmm` column of the summary, so stems must be
 unique; the Snakefile errors out on duplicates or missing files.
+
+After a run, commit the updated table from the cluster checkout and push so
+it can be pulled into other repositories:
+
+```bash
+git add dataFinal/assemblies/gene_ID_HMM_hits_summary.tsv
+git commit -m "Update gene ID HMM hit summary" && git push
+```
 
 ## Running a workflow
 
@@ -182,19 +195,21 @@ lists must match).
 
 ## Data locations
 
-Nothing under `data/` is committed. On the cluster:
+Nothing under `data/` is committed; `dataFinal/` is. On the cluster:
 
 | What | Path |
 |------|------|
 | Raw reads | `/tank/data/LS/petersob/metagenomes/ITE/<id>_R{1,2}.fastq.gz` |
 | MGassembly intermediates | `/tank/data/LS/petersob/petersob/ITE/ITE_dataProcessing_metagenomes/data/MGassembly_workshop/` |
 | geneID intermediates | `/tank/data/LS/petersob/petersob/ITE/ITE_dataProcessing_metagenomes/data/MGassembly_geneID_workshop/` |
-| Final products | `/tank/data/LS/petersob/petersob/ITE/MGassembly_final/{assemblies,ORFs,ORF_coverage,gene_ID}/` |
+| Final products (server only) | `/tank/data/LS/petersob/petersob/ITE/MGassembly_final/{assemblies,ORFs,ORF_coverage,gene_ID/hit_sequences}/` |
+| Final tables (in repo) | `dataFinal/assemblies/gene_ID_HMM_hits_summary.tsv` |
 | Containers | `/tank/data/LS/petersob/containers/*.sif` |
 | PLBS (scripts + HMMs) | `/tank/data/LS/petersob/Peterson_Lab_Bioinformatics_Scaffold` |
 
 Per-rule logs are written to a `logs/` subdirectory next to each rule's
-outputs.
+outputs (except `summarize_hmm_hits`, which logs to the geneID workshop
+directory so only the table lands in `dataFinal/`).
 
 ## Design notes and gotchas
 
@@ -250,3 +265,4 @@ Keep this section current as the project progresses.
 | 2026-12-02 | Added bowtie2 self-mapping and per-ORF coverage (`summarize_orf_coverage`); tuned Slurm resources. |
 | 2026-12-03 | Added `MGassembly_geneID` workflow: hmmsearch against ribosomal protein + `dsrA`/`hgcA`/TIGR marker HMMs, per-HMM hit FASTAs, and joined hit/coverage summary table. Removed an unused workflow. |
 | 2026-12-03 | Added this README. |
+| 2026-12-03 | Moved `hmm_cutoffs.py` / hit-summary script into the PLBS (`--cut-auto` added to `annotate_MGassembly_HMMsearch.py`). Hit summary table now written into the repo at `dataFinal/assemblies/gene_ID_HMM_hits_summary.tsv`. |

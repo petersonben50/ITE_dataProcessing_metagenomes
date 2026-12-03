@@ -20,8 +20,8 @@ metagenomes:
 
 # Base directory where all processed (intermediate) data will be stored.
 processed_data_root: "/tank/data/LS/petersob/petersob/ITE/ITE_dataProcessing_metagenomes/data/MGassembly_geneID_workshop"
-# Base directory where all final data will be stored. The summary table is
-# written to <final_data_root>/gene_ID.
+# Base directory where final data that stays on the server is stored (per-HMM
+# hit FASTAs are written to <final_data_root>/gene_ID/hit_sequences).
 final_data_root: "/tank/data/LS/petersob/petersob/ITE/MGassembly_final"
 
 # --- Inputs produced by the MGassembly workflow ---
@@ -102,5 +102,7 @@ hmm_fallback_evalue: 1.0e-5
 #                               Hit summary table                              #
 #==============================================================================#
 
-# Filename of the concatenated hit table written to <final_data_root>/gene_ID.
-hits_summary_filename: "HMM_hits_summary.tsv"
+# Path of the concatenated hit table. This lives inside the repository
+# (dataFinal/ is committed) so it can be pulled from other repos. A relative
+# path is resolved from the workflow directory (code/MGassembly_geneID).
+hits_summary: "../../dataFinal/assemblies/gene_ID_HMM_hits_summary.tsv"

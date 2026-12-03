@@ -32,7 +32,6 @@ HMM_SUMMARIZE_SCRIPT = os.path.join(PLBS_LOCATION, config["hmm_summarize_script_
 HMM_DIR = os.path.join(PLBS_LOCATION, config["hmm_dir_name"])
 HMM_DIR_IN_CONTAINER = os.path.join(PLBS_CONTAINER_MOUNT, config["hmm_dir_name"])
 HMM_FALLBACK_EVALUE = config.get("hmm_fallback_evalue", 1e-5)
-HITS_SUMMARY_FILENAME = config.get("hits_summary_filename", "HMM_hits_summary.tsv")
 
 # NOTE: the PLBS scripts and HMM files are declared as rule inputs wrapped in
 # ancient(), so they must exist but their modification time never triggers a
@@ -77,11 +76,12 @@ HMMSEARCH_STDOUT = HMMSEARCH_STEM + ".hmmsearch.txt"
 HMMSEARCH_TBLOUT = HMMSEARCH_STEM + ".hmmsearch.tblout"
 HMMSEARCH_DOMTBLOUT = HMMSEARCH_STEM + ".hmmsearch.domtblout"
 HMMSEARCH_HITS_FAA = HMMSEARCH_STEM + ".hmm_hits.faa"
-# Final outputs: one table of all hits and, per HMM, the hit sequences from
-# all metagenomes concatenated (input for downstream phylogenetics).
-GENE_ID_DIR = os.path.join(FINAL_DATA_ROOT, "gene_ID")
-HITS_SUMMARY = os.path.join(GENE_ID_DIR, HITS_SUMMARY_FILENAME)
-HIT_SEQUENCES_DIR = os.path.join(GENE_ID_DIR, "hit_sequences")
+# Final outputs. The hit table is committed to this repository (relative
+# path, resolved from the workflow directory); the per-HMM hit sequences from
+# all metagenomes (input for downstream phylogenetics) stay on the server
+# under final_data_root.
+HITS_SUMMARY = config["hits_summary"]
+HIT_SEQUENCES_DIR = os.path.join(FINAL_DATA_ROOT, "gene_ID", "hit_sequences")
 HIT_SEQUENCES_FAA = os.path.join(HIT_SEQUENCES_DIR, "{hmm}.faa")
 
 
@@ -225,8 +225,9 @@ rule summarize_hmm_hits:
 
     localrule: True
 
+    # Log goes to the workshop dir so nothing but the table lands in dataFinal/.
     log:
-        os.path.join(GENE_ID_DIR, "logs", "summarize_hmm_hits.log")
+        os.path.join(PROCESSED_DATA_ROOT, "logs", "summarize_hmm_hits.log")
 
     shell:
         """
