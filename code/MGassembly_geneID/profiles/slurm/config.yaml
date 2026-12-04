@@ -25,6 +25,18 @@ set-resources:
     mem: 8G
     slurm_partition: batch
     runtime: 120
+  # One job per configured phylogeny. ~1000 reference + hit proteins: MAFFT
+  # --auto picks FFT-NS-2 at this size and FastTreeMP finishes in minutes.
+  align_marker_proteins:
+    cpus_per_task: 8
+    mem: 16G
+    slurm_partition: batch
+    runtime: 240
+  build_marker_tree:
+    cpus_per_task: 8
+    mem: 16G
+    slurm_partition: batch
+    runtime: 480
 
 # Enable Apptainer container usage for rules that specify a 'container:' directive.
 use-apptainer: true

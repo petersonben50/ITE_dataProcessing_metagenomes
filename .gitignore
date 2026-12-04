@@ -10,3 +10,8 @@ snakemake_master_*.err
 
 # macOS
 .DS_Store
+.Rproj.user
+
+# Knitted R Markdown output
+code/*.html
+code/*_files/

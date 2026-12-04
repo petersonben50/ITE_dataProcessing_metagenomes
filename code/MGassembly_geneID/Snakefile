@@ -3,8 +3,9 @@
 #==============================================================================#
 # Searches the amino acid ORFs predicted by the MGassembly workflow against a
 # panel of HMMs (hmmsearch, inside the hmmer container), collects the hit
-# sequences per HMM, and summarizes every hit, joined to ORF read coverage, in
-# a single TSV under final_data_root/gene_ID.
+# sequences per HMM, summarizes every hit, joined to ORF read coverage, in a
+# single TSV, and builds single-marker protein phylogenies (MAFFT/trimAl/
+# FastTree) for selected HMMs together with reference protein sets.
 
 import os
 import re
@@ -33,13 +34,32 @@ HMM_DIR = os.path.join(PLBS_LOCATION, config["hmm_dir_name"])
 HMM_DIR_IN_CONTAINER = os.path.join(PLBS_CONTAINER_MOUNT, config["hmm_dir_name"])
 HMM_FALLBACK_EVALUE = config.get("hmm_fallback_evalue", 1e-5)
 
+# Phylogeny containers, wrappers and reference protein DBs. The MAFFT and
+# FastTree wrappers run inside their containers and import a helper module
+# from the same directory, so the helper must exist beside them.
+MAFFT_TRIMAL_CONTAINER = config["mafft_trimal_container"]
+FASTTREE_CONTAINER = config["fasttree_container"]
+MAFFT_SCRIPT = os.path.join(PLBS_LOCATION, config["mafft_wrapper_script_name"])
+MAFFT_SCRIPT_IN_CONTAINER = os.path.join(PLBS_CONTAINER_MOUNT, config["mafft_wrapper_script_name"])
+FASTTREE_SCRIPT = os.path.join(PLBS_LOCATION, config["fasttree_wrapper_script_name"])
+FASTTREE_SCRIPT_IN_CONTAINER = os.path.join(PLBS_CONTAINER_MOUNT, config["fasttree_wrapper_script_name"])
+PHYLOGENY_HELPER = os.path.join(PLBS_LOCATION, config["phylogeny_helper_module_name"])
+PROTEIN_DB_DIR = os.path.join(PLBS_LOCATION, config["protein_db_dir_name"])
+PROTEIN_DB_DIR_IN_CONTAINER = os.path.join(PLBS_CONTAINER_MOUNT, config["protein_db_dir_name"])
+TRIMAL_MODE = config.get("trimal_mode", "automated1")
+FASTTREE_MODEL = config.get("fasttree_model", "LG")
+FASTTREE_GAMMA = config.get("fasttree_gamma", True)
+
 # NOTE: the PLBS scripts and HMM files are declared as rule inputs wrapped in
 # ancient(), so they must exist but their modification time never triggers a
 # rerun (a git checkout/pull in the PLBS would otherwise invalidate every
 # search). To deliberately propagate a script or model change, use e.g.
 # `snakemake --forcerun hmmsearch_orfs`.
 for _script_label, _script_path in (("hmmsearch wrapper", HMMSEARCH_SCRIPT),
-                                    ("HMM hit summary", HMM_SUMMARIZE_SCRIPT)):
+                                    ("HMM hit summary", HMM_SUMMARIZE_SCRIPT),
+                                    ("MAFFT/trimAl wrapper", MAFFT_SCRIPT),
+                                    ("FastTree wrapper", FASTTREE_SCRIPT),
+                                    ("protein phylogeny helper", PHYLOGENY_HELPER)):
     if not os.path.exists(_script_path):
         raise FileNotFoundError(f"Error: {_script_label} script not found at {_script_path}. "
                                 "Please ensure 'plbs_location' in config.yaml is correct "
@@ -63,6 +83,29 @@ for _hmm_file in config["hmms"]:
     HMMS[_stem] = _host_path
     HMMS_IN_CONTAINER[_stem] = os.path.join(HMM_DIR_IN_CONTAINER, _hmm_file)
 
+# Phylogenies: tree name -> {"hmm": <HMM identifier>, "reference": <host path
+# or None>, "reference_in_container": <container path or None>}. A configured
+# reference file must exist and be non-empty; the wrapper is never silently
+# run in hits-only mode in its place.
+PHYLOGENIES = {}
+for _name, _spec in (config.get("phylogenies") or {}).items():
+    if not isinstance(_spec, dict) or "hmm" not in _spec:
+        raise ValueError(f"Error: phylogeny '{_name}' must be a mapping with an 'hmm' key.")
+    if _spec["hmm"] not in HMMS:
+        raise ValueError(f"Error: phylogeny '{_name}' refers to HMM '{_spec['hmm']}', "
+                         "which is not listed under 'hmms' in config.yaml.")
+    _ref_file = _spec.get("reference_proteins")
+    _ref_host = _ref_container = None
+    if _ref_file:
+        _ref_host = os.path.join(PROTEIN_DB_DIR, _ref_file)
+        _ref_container = os.path.join(PROTEIN_DB_DIR_IN_CONTAINER, _ref_file)
+        if not os.path.isfile(_ref_host) or os.path.getsize(_ref_host) == 0:
+            raise FileNotFoundError(f"Error: reference proteins for phylogeny '{_name}' are missing "
+                                    f"or empty at {_ref_host}. Please ensure 'plbs_location', "
+                                    "'protein_db_dir_name' and 'phylogenies' in config.yaml are correct.")
+    PHYLOGENIES[_name] = {"hmm": _spec["hmm"], "reference": _ref_host,
+                          "reference_in_container": _ref_container}
+
 
 # --- 2. Define Output Directories and Naming Conventions ---
 # Inputs from the MGassembly workflow.
@@ -83,18 +126,33 @@ HMMSEARCH_HITS_FAA = HMMSEARCH_STEM + ".hmm_hits.faa"
 HITS_SUMMARY = config["hits_summary"]
 HIT_SEQUENCES_DIR = os.path.join(FINAL_DATA_ROOT, "gene_ID", "hit_sequences")
 HIT_SEQUENCES_FAA = os.path.join(HIT_SEQUENCES_DIR, "{hmm}.faa")
+# Protein phylogenies. The PLBS wrappers write <basename><ext> into the output
+# directory; all alignment products and tool logs stay in the workshop, and
+# only the Newick tree is copied into the repository.
+PHYLOGENY_DIR = os.path.join(PROCESSED_DATA_ROOT, "phylogeny", "{marker}")
+PHYLOGENY_STEM = os.path.join(PHYLOGENY_DIR, "{marker}")
+PHYLOGENY_COMBINED_FAA = PHYLOGENY_STEM + ".combined.faa"
+PHYLOGENY_ALIGNED_FAA = PHYLOGENY_STEM + ".aligned.faa"
+PHYLOGENY_FILTERED_FAA = PHYLOGENY_STEM + ".filtered.faa"
+PHYLOGENY_MAFFT_LOG = PHYLOGENY_STEM + ".mafft.log"
+PHYLOGENY_TRIMAL_LOG = PHYLOGENY_STEM + ".trimal.log"
+PHYLOGENY_TREE = PHYLOGENY_STEM + ".tree.nwk"
+PHYLOGENY_FASTTREE_LOG = PHYLOGENY_STEM + ".fasttree.log"
+FINAL_TREE = os.path.join(config.get("trees_dir", "../../dataFinal/assemblies"), "gene_ID_{marker}_tree.nwk")
 
 
 wildcard_constraints:
     metagenome_id = "|".join(re.escape(m) for m in METAGENOMES),
-    hmm = "|".join(re.escape(h) for h in HMMS)
+    hmm = "|".join(re.escape(h) for h in HMMS),
+    marker = "|".join(re.escape(m) for m in PHYLOGENIES) or "NONE"
 
 
 # --- 3. Rule All (Define the final targets of the workflow) ---
 rule all:
     input:
         HITS_SUMMARY,
-        expand(HIT_SEQUENCES_FAA, hmm=HMMS)
+        expand(HIT_SEQUENCES_FAA, hmm=HMMS),
+        expand(FINAL_TREE, marker=PHYLOGENIES)
 
 
 # --- 4. Rule to search one metagenome's ORFs against one HMM ---
@@ -238,4 +296,137 @@ rule summarize_hmm_hits:
             --fallback-evalue {params.fallback_evalue} \\
             --output "{output.summary}" \\
             2> "{log}"
+        """
+
+
+# --- 7. Rule to align and filter one marker's proteins ---
+# Pools the hit sequences of the marker's HMM across all metagenomes, adds the
+# configured reference proteins (if any), aligns with MAFFT (--amino --auto)
+# and filters columns with trimAl, inside the mafft_trimal container. The
+# wrapper writes its own MAFFT/trimAl logs; wrapper stderr goes to the
+# Snakemake log. It fails (no placeholder output) with fewer than three total
+# proteins, duplicate IDs between hits and references, or invalid residues.
+def _phylogeny_reference_input(wildcards):
+    reference = PHYLOGENIES[wildcards.marker]["reference"]
+    return [ancient(reference)] if reference else []
+
+
+def _phylogeny_reference_arg(wildcards):
+    reference = PHYLOGENIES[wildcards.marker]["reference_in_container"]
+    return f'--reference-proteins "{reference}"' if reference else ""
+
+
+rule align_marker_proteins:
+    name: "align_marker_proteins"
+
+    input:
+        proteins = lambda wildcards: HIT_SEQUENCES_FAA.format(hmm=PHYLOGENIES[wildcards.marker]["hmm"]),
+        reference = _phylogeny_reference_input,
+        mafft_script = ancient(MAFFT_SCRIPT),
+        helper_module = ancient(PHYLOGENY_HELPER)
+
+    output:
+        combined = PHYLOGENY_COMBINED_FAA,
+        aligned = PHYLOGENY_ALIGNED_FAA,
+        filtered = PHYLOGENY_FILTERED_FAA,
+        mafft_log = PHYLOGENY_MAFFT_LOG,
+        trimal_log = PHYLOGENY_TRIMAL_LOG
+
+    params:
+        output_dir = PHYLOGENY_DIR,
+        reference_arg = _phylogeny_reference_arg,
+        trim_mode = TRIMAL_MODE,
+        internal_script_path = MAFFT_SCRIPT_IN_CONTAINER
+
+    resources:
+        cpus_per_task = 8,
+        mem = "16G",
+        runtime = 240
+
+    log:
+        os.path.join(PROCESSED_DATA_ROOT, "phylogeny", "logs", "{marker}_align.log")
+
+    container: MAFFT_TRIMAL_CONTAINER
+
+    shell:
+        """
+        python3 {params.internal_script_path} \\
+            --input-proteins "{input.proteins}" \\
+            {params.reference_arg} \\
+            --output-dir "{params.output_dir}" \\
+            --output-basename "{wildcards.marker}" \\
+            --threads {resources.cpus_per_task} \\
+            --trim-mode {params.trim_mode} \\
+            2> "{log}"
+        """
+
+
+# --- 8. Rule to infer one marker's tree with FastTree ---
+# Unrooted tree from the filtered alignment inside the fasttree container.
+# >1 thread selects FastTreeMP (the wrapper sets OMP_NUM_THREADS). Internal
+# node values are SH-like local supports, not bootstraps.
+rule build_marker_tree:
+    name: "build_marker_tree"
+
+    input:
+        alignment = PHYLOGENY_FILTERED_FAA,
+        fasttree_script = ancient(FASTTREE_SCRIPT),
+        helper_module = ancient(PHYLOGENY_HELPER)
+
+    output:
+        tree = PHYLOGENY_TREE,
+        fasttree_log = PHYLOGENY_FASTTREE_LOG
+
+    params:
+        output_dir = PHYLOGENY_DIR,
+        model = FASTTREE_MODEL,
+        gamma_arg = "" if FASTTREE_GAMMA else "--no-gamma",
+        internal_script_path = FASTTREE_SCRIPT_IN_CONTAINER
+
+    resources:
+        cpus_per_task = 8,
+        mem = "16G",
+        runtime = 480
+
+    log:
+        os.path.join(PROCESSED_DATA_ROOT, "phylogeny", "logs", "{marker}_fasttree.log")
+
+    container: FASTTREE_CONTAINER
+
+    shell:
+        """
+        python3 {params.internal_script_path} \\
+            --input-alignment "{input.alignment}" \\
+            --output-dir "{params.output_dir}" \\
+            --output-basename "{wildcards.marker}" \\
+            --threads {resources.cpus_per_task} \\
+            --model {params.model} \\
+            {params.gamma_arg} \\
+            2> "{log}"
+        """
+
+
+# --- 9. Rule to copy the final tree into the repository ---
+# Runs locally, outside any container, because dataFinal/ (in the repository)
+# is not among the Apptainer bind mounts; the alignment and tool logs stay in
+# the workshop directory.
+rule collect_marker_tree:
+    name: "collect_marker_tree"
+
+    input:
+        PHYLOGENY_TREE
+
+    output:
+        FINAL_TREE
+
+    resources:
+        cpus_per_task = 1,
+        mem = "1G",
+        runtime = 10
+
+    localrule: True
+
+    shell:
+        """
+        cp "{input}" "{output}"
         """

@@ -25,7 +25,8 @@ products live outside the repo on `/tank`.
 - [Repository layout](#repository-layout)
 - [Workflows](#workflows)
   - [1. `MGassembly` — QC, assembly, ORFs, read mapping](#1-mgassembly--qc-assembly-orfs-read-mapping)
-  - [2. `MGassembly_geneID` — HMM gene identification](#2-mgassembly_geneid--hmm-gene-identification)
+  - [2. `MGassembly_geneID` — HMM gene identification and marker phylogenies](#2-mgassembly_geneid--hmm-gene-identification-and-marker-phylogenies)
+  - [3. `MGassembly_analysis.Rmd` — rp16 normalization and gene coverage](#3-mgassembly_analysisrmd--rp16-normalization-and-gene-coverage)
 - [Running a workflow](#running-a-workflow)
 - [Data locations](#data-locations)
 - [Design notes and gotchas](#design-notes-and-gotchas)
@@ -37,17 +38,24 @@ products live outside the repo on `/tank`.
 ```
 .
 ├── README.md
+├── ITE_dataProcessing_metagenomes.Rproj
 ├── .gitignore                  # ignores data/, .snakemake/, Slurm master logs
 ├── dataFinal/                  # committed final tables (small, shareable)
 │   └── assemblies/
-│       └── gene_ID_HMM_hits_summary.tsv
+│       ├── gene_ID_HMM_hits_summary.tsv          # from MGassembly_geneID
+│       ├── gene_ID_hgcA_tree.nwk                 # from MGassembly_geneID
+│       ├── gene_ID_dsrA_tree.nwk                 # from MGassembly_geneID
+│       ├── rp16_summed_coverage.tsv              # from MGassembly_analysis.Rmd
+│       ├── rp16_normalization_vector.tsv         # from MGassembly_analysis.Rmd
+│       └── functional_gene_normalized_coverage.tsv  # from MGassembly_analysis.Rmd
 └── code/
+    ├── MGassembly_analysis.Rmd # local R analysis of the hit summary table
     ├── MGassembly/             # workflow 1: reads -> assembly -> ORFs -> coverage
     │   ├── Snakefile
     │   ├── config.yaml
     │   ├── run_workflow.sh     # sbatch entry point
     │   └── profiles/slurm/config.yaml
-    └── MGassembly_geneID/      # workflow 2: ORFs -> hmmsearch -> hit summary
+    └── MGassembly_geneID/      # workflow 2: ORFs -> hmmsearch -> hit summary -> marker trees
         ├── Snakefile
         ├── config.yaml
         ├── run_workflow.sh
@@ -108,15 +116,16 @@ Key `config.yaml` parameters:
 | `pyrodigal_procedure` | `meta` | |
 | `orf_coverage_min_mapq` | `0` | |
 
-### 2. `MGassembly_geneID` — HMM gene identification
+### 2. `MGassembly_geneID` — HMM gene identification and marker phylogenies
 
 Location: [`code/MGassembly_geneID/`](code/MGassembly_geneID/)
 
 Depends on the `MGassembly` outputs (`<final>/ORFs/<id>.faa` and
 `<final>/ORF_coverage/<id>_ORF_coverage.tsv`). Searches every metagenome's
 ORFs against a panel of HMMs and produces a single hit table (committed to
-this repo under `dataFinal/`) plus per-HMM FASTA files for downstream
-phylogenetics (kept on the server).
+this repo under `dataFinal/`), per-HMM FASTA files of the hits (kept on the
+server), and, for selected markers, a protein phylogeny of the hits together
+with a reference set (tree committed under `dataFinal/`).
 
 ```
 <final>/ORFs/<id>.faa ──► hmmsearch_orfs (one job per metagenome × HMM)
@@ -127,6 +136,12 @@ phylogenetics (kept on the server).
                  │                                    │
                  ▼                                    ▼
    <final>/gene_ID/hit_sequences/<hmm>.faa   dataFinal/assemblies/gene_ID_HMM_hits_summary.tsv
+                 │
+                 ▼  (+ reference proteins from PLBS, per configured marker)
+   align_marker_proteins (MAFFT → trimAl) ──► build_marker_tree (FastTree) ──► collect_marker_tree
+                                                                                      │
+                                                                                      ▼
+                                                              dataFinal/assemblies/gene_ID_<marker>_tree.nwk
 ```
 
 | Rule | Tool / container | What it does | Output location |
@@ -134,6 +149,9 @@ phylogenetics (kept on the server).
 | `hmmsearch_orfs` | HMMER (`hmmer.sif`) via PLBS `annotate_MGassembly_HMMsearch.py` | `hmmsearch` of one HMM against one metagenome's ORFs, with `--cut-auto` (threshold from the model header: TC → GA → NC; falls back to `hmm_fallback_evalue` = 1e-5 if none) and `--keep-domtblout`. Also extracts hit sequences to FASTA. | `<processed>/hmmsearch/<id>/<id>__<hmm>.hmmsearch.{txt,tblout,domtblout}`, `<id>__<hmm>.hmm_hits.faa` |
 | `concatenate_hit_sequences` | `cat` (local rule) | Concatenates each HMM's hit FASTAs across all metagenomes. Headers stay unique because ORF IDs carry the metagenome prefix. | `<final>/gene_ID/hit_sequences/<hmm>.faa` |
 | `summarize_hmm_hits` | Python (local rule) via PLBS `annotate_MGassembly_HMMsummarize.py` | Joins every tblout/domtblout to the ORF coverage tables; one row per hit with score/E-value, HMM coverage, applied cutoff type/value, ORF depth, and a `best_hit_for_orf` flag marking the top-scoring HMM when an ORF hits several. See the PLBS script docstring for column definitions. | `dataFinal/assemblies/gene_ID_HMM_hits_summary.tsv` (in repo; path set by `hits_summary`). Log in `<processed>/logs/`. |
+| `align_marker_proteins` | MAFFT 7.525 + trimAl 1.5.1 (`mafft_trimal.sif`) via PLBS `annotate_MGassembly_proteins_MAFFT.py` | One job per entry in `phylogenies`. Pools the marker HMM's hits across metagenomes with the configured reference proteins (gaps in the reference are stripped and everything is realigned), MAFFT `--amino --auto`, then trimAl (`trimal_mode`, default `automated1`). Fails with < 3 total proteins, duplicate IDs, or invalid residues. | `<processed>/phylogeny/<marker>/<marker>.{combined,aligned,filtered}.faa`, `.mafft.log`, `.trimal.log` |
+| `build_marker_tree` | FastTree 2.2.0 (`fasttree.sif`) via PLBS `annotate_MGassembly_proteins_FastTree.py` | Unrooted ML tree from the filtered alignment (`fasttree_model`, default LG; Gamma20 rescaling unless `fasttree_gamma: false`). > 1 thread uses FastTreeMP. Internal values are SH-like local supports, not bootstraps. | `<processed>/phylogeny/<marker>/<marker>.tree.nwk`, `.fasttree.log` |
+| `collect_marker_tree` | `cp` (local rule) | Copies the Newick tree into the repo. | `dataFinal/assemblies/gene_ID_<marker>_tree.nwk` |
 
 HMM panel (from `<plbs>/resources/HMMs/`, configured under `hmms`):
 
@@ -146,12 +164,64 @@ The HMM file stem (e.g. `rpL2_bact`) is the `{hmm}` wildcard, appears in
 output filenames, and is the `hmm` column of the summary, so stems must be
 unique; the Snakefile errors out on duplicates or missing files.
 
-After a run, commit the updated table from the cluster checkout and push so
-it can be pulled into other repositories:
+Marker phylogenies (configured under `phylogenies`; the key is the `{marker}`
+wildcard and tree name):
+
+| Marker | HMM | Reference proteins (`<plbs>/resources/protein_DBs/`) |
+|--------|-----|------------------------------------------------------|
+| `hgcA` | `hgcA` | `Hg-MATE-Db.v1.01142021_ISOCELMAG_HgcA.fas` (1020 seqs) |
+| `dsrA` | `dsrA_TIGR02064` | `muller_DsrA_dataset_final.faa` (386 seqs) |
+
+`reference_proteins` may be omitted for a hits-only tree. A configured
+reference that is missing or empty fails at parse time rather than silently
+running hits-only. A marker whose pooled hits + references total fewer than
+three proteins fails in `align_marker_proteins` (by design — no placeholder
+trees); with `--keep-going` the rest of the workflow still completes, and the
+marker can be dropped from `phylogenies`.
+
+After a run, commit the updated table and trees from the cluster checkout and
+push so they can be pulled into other repositories:
 
 ```bash
-git add dataFinal/assemblies/gene_ID_HMM_hits_summary.tsv
-git commit -m "Update gene ID HMM hit summary" && git push
+git add dataFinal/assemblies/
+git commit -m "Update gene ID HMM hit summary and marker trees" && git push
+```
+
+### 3. `MGassembly_analysis.Rmd` — rp16 normalization and gene coverage
+
+Runs locally (not on the cluster) from the RStudio project
+(`ITE_dataProcessing_metagenomes.Rproj`) and reads
+`dataFinal/assemblies/gene_ID_HMM_hits_summary.tsv`. Requires R ≥ 4.6 with
+`tidyverse`, `knitr`, and `rmarkdown`.
+
+Steps:
+
+1. **Filter hits.** Keep `best_hit_for_orf == TRUE` (so an ORF hitting both the
+   archaeal and bacterial HMM for a ribosomal protein is counted once) and
+   `hmm_coverage >= min_hmm_coverage` (default 0.5; set in the `settings`
+   chunk).
+2. **rp16 normalization vector.** For each of the 16 ribosomal protein genes
+   (`_arch` + `_bact` HMMs pooled), sum `mean_depth` across hits in each
+   metagenome, then take the mean of the 16 sums. That mean is the estimated
+   number of *genome equivalents* per metagenome; median, SD, and CV are
+   reported alongside.
+3. **Functional gene coverage.** Sum `mean_depth` of `hgcA`, `dsrA_TIGR02064`,
+   `TIGR03080_1` (pmoA/amoA), `TIGR03256_1` (mcrA), and `TIGR04550_1` (mmoD)
+   per metagenome and divide by the normalization vector, giving gene copies
+   per genome equivalent. A per-ORF `hgcA` table is also printed.
+
+Outputs written to `dataFinal/assemblies/`:
+
+| File | Contents |
+|------|----------|
+| `rp16_summed_coverage.tsv` | One row per metagenome × rp gene: ORF counts (total/archaeal/bacterial) and summed depth. |
+| `rp16_normalization_vector.tsv` | One row per metagenome: `genome_equivalents` (mean), median, SD, CV, number of rp genes detected. |
+| `functional_gene_normalized_coverage.tsv` | One row per metagenome × functional HMM: ORF count, summed depth, genome equivalents, `copies_per_genome`. |
+
+Knit from RStudio, or from the shell:
+
+```bash
+Rscript -e 'rmarkdown::render("code/MGassembly_analysis.Rmd")'
 ```
 
 ## Running a workflow
@@ -201,15 +271,16 @@ Nothing under `data/` is committed; `dataFinal/` is. On the cluster:
 |------|------|
 | Raw reads | `/tank/data/LS/petersob/metagenomes/ITE/<id>_R{1,2}.fastq.gz` |
 | MGassembly intermediates | `/tank/data/LS/petersob/petersob/ITE/ITE_dataProcessing_metagenomes/data/MGassembly_workshop/` |
-| geneID intermediates | `/tank/data/LS/petersob/petersob/ITE/ITE_dataProcessing_metagenomes/data/MGassembly_geneID_workshop/` |
+| geneID intermediates | `/tank/data/LS/petersob/petersob/ITE/ITE_dataProcessing_metagenomes/data/MGassembly_geneID_workshop/{hmmsearch,phylogeny}/` |
 | Final products (server only) | `/tank/data/LS/petersob/petersob/ITE/MGassembly_final/{assemblies,ORFs,ORF_coverage,gene_ID/hit_sequences}/` |
-| Final tables (in repo) | `dataFinal/assemblies/gene_ID_HMM_hits_summary.tsv` |
+| Final tables/trees (in repo) | `dataFinal/assemblies/gene_ID_HMM_hits_summary.tsv`, `gene_ID_<marker>_tree.nwk`, and the three tables written by `MGassembly_analysis.Rmd` |
 | Containers | `/tank/data/LS/petersob/containers/*.sif` |
-| PLBS (scripts + HMMs) | `/tank/data/LS/petersob/Peterson_Lab_Bioinformatics_Scaffold` |
+| PLBS (scripts, HMMs, reference protein DBs) | `/tank/data/LS/petersob/Peterson_Lab_Bioinformatics_Scaffold` |
 
 Per-rule logs are written to a `logs/` subdirectory next to each rule's
-outputs (except `summarize_hmm_hits`, which logs to the geneID workshop
-directory so only the table lands in `dataFinal/`).
+outputs, except the rules whose outputs land in `dataFinal/`
+(`summarize_hmm_hits`, phylogeny rules), which log to the geneID workshop
+directory so only the final tables/trees are committed.
 
 ## Design notes and gotchas
 
@@ -230,8 +301,10 @@ directory so only the table lands in `dataFinal/`).
 - **Container paths vs. host paths.** Rules that run inside a container call
   scripts at `/opt/plbs/...`, while the Snakefile checks for existence at the
   host `plbs_location`. Local rules (`collect_assembly`,
-  `concatenate_hit_sequences`, `summarize_hmm_hits`) run outside containers on
-  the master node and use host paths.
+  `concatenate_hit_sequences`, `summarize_hmm_hits`, `collect_marker_tree`)
+  run outside containers on the master node and use host paths. Anything
+  written into `dataFinal/` goes through a local rule, because the repository
+  directory is not among the Apptainer bind mounts.
 - **Slurm status via `squeue`.** The profile sets
   `slurm-status-command: squeue` because `sacct`/slurmdbd is unreachable from
   compute nodes on this cluster. This relies on `MinJobAge` (300 s) exceeding
@@ -249,10 +322,11 @@ directory so only the table lands in `dataFinal/`).
   `snakemake-executor-plugin-slurm`.
 - Apptainer (`/usr/bin/apptainer`).
 - Container images: `fastp.sif`, `metaSPADes.sif`, `pyrodigal.sif`,
-  `mapping_bowtie2.sif`, `hmmer.sif`.
+  `mapping_bowtie2.sif`, `hmmer.sif`, `mafft_trimal.sif`, `fasttree.sif`.
 - A checkout of the Peterson Lab Bioinformatics Scaffold at `plbs_location`
-  containing the wrapper scripts listed in each `config.yaml` and the HMM
-  profiles under `resources/HMMs/`.
+  containing the wrapper scripts listed in each `config.yaml`, the HMM
+  profiles under `resources/HMMs/`, and the reference protein sets under
+  `resources/protein_DBs/`.
 
 ## Status / changelog
 
@@ -266,3 +340,5 @@ Keep this section current as the project progresses.
 | 2026-12-03 | Added `MGassembly_geneID` workflow: hmmsearch against ribosomal protein + `dsrA`/`hgcA`/TIGR marker HMMs, per-HMM hit FASTAs, and joined hit/coverage summary table. Removed an unused workflow. |
 | 2026-12-03 | Added this README. |
 | 2026-12-03 | Moved `hmm_cutoffs.py` / hit-summary script into the PLBS (`--cut-auto` added to `annotate_MGassembly_HMMsearch.py`). Hit summary table now written into the repo at `dataFinal/assemblies/gene_ID_HMM_hits_summary.tsv`. |
+| 2026-12-03 | Added `hgcA` and `dsrA` marker phylogenies (MAFFT → trimAl → FastTree against Hg-MATE / Müller DsrA references); trees committed to `dataFinal/assemblies/`, alignments kept in the workshop. |
+| 2026-12-03 | Added `code/MGassembly_analysis.Rmd` (R project): rp16-based genome-equivalent normalization vector and normalized `hgcA`/TIGRFAM functional gene coverage; writes three derived tables to `dataFinal/assemblies/`. |

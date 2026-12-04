@@ -33,12 +33,19 @@ orf_coverage_dir: "/tank/data/LS/petersob/petersob/ITE/MGassembly_final/ORF_cove
 
 # Apptainer container names
 hmmer_container: "/tank/data/LS/petersob/containers/hmmer.sif"
+mafft_trimal_container: "/tank/data/LS/petersob/containers/mafft_trimal.sif"
+fasttree_container: "/tank/data/LS/petersob/containers/fasttree.sif"
 
 # Wrapper scripts and resources. Relative to PLBS.
 plbs_location: "/tank/data/LS/petersob/Peterson_Lab_Bioinformatics_Scaffold"
 hmmsearch_wrapper_script_name: "executables/MGassemblyAnnotation/annotate_MGassembly_HMMsearch.py"
 hmm_summarize_script_name: "executables/MGassemblyAnnotation/annotate_MGassembly_HMMsummarize.py"
+mafft_wrapper_script_name: "executables/MGassemblyAnnotation/annotate_MGassembly_proteins_MAFFT.py"
+fasttree_wrapper_script_name: "executables/MGassemblyAnnotation/annotate_MGassembly_proteins_FastTree.py"
+# Helper module imported by both phylogeny wrappers; must sit beside them.
+phylogeny_helper_module_name: "executables/MGassemblyAnnotation/annotate_MGassembly_protein_phylogeny.py"
 hmm_dir_name: "resources/HMMs"
+protein_db_dir_name: "resources/protein_DBs"
 # Where run_workflow.sh binds the PLBS inside the containers. Only change this
 # for local testing without Apptainer (set it equal to plbs_location).
 plbs_container_mount: "/opt/plbs"
@@ -106,3 +113,38 @@ hmm_fallback_evalue: 1.0e-5
 # (dataFinal/ is committed) so it can be pulled from other repos. A relative
 # path is resolved from the workflow directory (code/MGassembly_geneID).
 hits_summary: "../../dataFinal/assemblies/gene_ID_HMM_hits_summary.tsv"
+
+#==============================================================================#
+#                     Protein phylogenies (MAFFT/trimAl/FastTree)              #
+#==============================================================================#
+
+# Single-marker protein trees. Each entry builds one tree from the pooled hit
+# sequences of one HMM (all metagenomes, <final_data_root>/gene_ID/
+# hit_sequences/<hmm>.faa), optionally together with a reference protein set
+# from <plbs_location>/<protein_db_dir_name>. The key names the tree.
+#   hmm:                 HMM identifier (file stem from 'hmms' above)
+#   reference_proteins:  reference FASTA filename, or omit for hits only.
+#                        A configured file that is missing or empty is an error.
+# Alignment, filtered alignment and tool logs stay in <processed_data_root>/
+# phylogeny/<name>/; only the Newick tree is copied into the repository
+# (see trees_dir). A marker with fewer than three total proteins fails
+# (wrapper requirement); drop it from this list if it has too few hits.
+phylogenies:
+  hgcA:
+    hmm: "hgcA"
+    reference_proteins: "Hg-MATE-Db.v1.01142021_ISOCELMAG_HgcA.fas"
+  dsrA:
+    hmm: "dsrA_TIGR02064"
+    reference_proteins: "muller_DsrA_dataset_final.faa"
+
+# trimAl column filtering mode: automated1, gappyout, strict, strictplus, nogaps.
+trimal_mode: "automated1"
+# FastTree protein substitution model: LG, WAG or JTT.
+fasttree_model: "LG"
+# Rescale branch lengths/likelihoods with Gamma20 (false passes --no-gamma).
+fasttree_gamma: true
+
+# Directory (relative to the workflow directory) receiving the final trees as
+# gene_ID_<name>_tree.nwk. Trees are unrooted; internal values are SH-like
+# local supports.
+trees_dir: "../../dataFinal/assemblies"
